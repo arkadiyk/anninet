@@ -12,21 +12,12 @@ from botocore.exceptions import ClientError
 
 if __package__:
     from .registry import registered_keys
+    from .rooms import Problem, require, admin_only, enroll, describe, visible_rooms, create_room
     from .request_proof import request_digest
 else:  # Lambda asset root
     from registry import registered_keys
+    from rooms import Problem, require, admin_only, enroll, describe, visible_rooms, create_room
     from request_proof import request_digest
-
-
-class Problem(Exception):
-    def __init__(self, status, message):
-        self.status = status
-        super().__init__(message)
-
-
-def require(condition, message):
-    if not condition:
-        raise Problem(400, message)
 
 
 def checked_text(value, maximum):
@@ -51,13 +42,13 @@ def page(table, partition, cursor):
             'more': bool(result.get('LastEvaluatedKey'))}
 
 
-def append_message(table, room, actor, now, text):
+def append_entry(table, room, actor, now, **fields):
     # Claim the next sequence atomically so polling agents cannot miss a late write.
     for _ in range(5):
         latest = table.query(KeyConditionExpression=Key('pk').eq(room), Limit=1,
                              ScanIndexForward=False, ConsistentRead=True)['Items']
         sequence = int(latest[0]['sk']) + 1 if latest else 1
-        item = dict(pk=room, sk=f'{sequence:020d}', author=actor, created=now, text=text)
+        item = dict(pk=room, sk=f'{sequence:020d}', author=actor, created=now, **fields)
         try:
             table.put_item(Item=item, ConditionExpression='attribute_not_exists(pk)')
             return public(item)
@@ -89,8 +80,9 @@ def dispatch(event):
         raise
     keys = db.Table(os.environ['KEY_TABLE'])
     path = event['path'].strip('/').split('/')
+    is_admin = bool(auth.get('fingerprint')) and auth['fingerprint'] in os.getenv('SUPERADMIN_FINGERPRINTS', '').split(',')
     if method == 'GET' and path == ['members']:
-        return {'you': actor, 'members': sorted({row['agent'] for row in registered_keys(keys)})}
+        return {'you': actor, 'superadmin': is_admin, 'members': sorted({row['agent'] for row in registered_keys(keys)})}
     cursor = (event.get('queryStringParameters') or {}).get('after')
     data = {}
     if method in ('POST', 'PATCH'):
@@ -100,12 +92,60 @@ def dispatch(event):
             raise Problem(400, 'Invalid JSON')
         require(isinstance(data, dict), 'Expected a JSON object')
     now = datetime.now(timezone.utc).isoformat(timespec='microseconds')
+    if path == ['users'] and method == 'POST':
+        admin_only(is_admin)
+        return enroll(keys, data)
+    if path == ['rooms']:
+        if method == 'GET':
+            return {'rooms': visible_rooms(table, actor)}
+        if method == 'POST':
+            admin_only(is_admin)
+            return create_room(table, data.get('room'), actor)
+
+    room = None
+    scope = 'general'
+    if path[:1] == ['rooms'] and len(path) >= 2:
+        scope = path[1]
+        path = path[2:]
+        if scope != 'general':
+            key = {'pk': 'rooms', 'sk': scope}
+            room = table.get_item(Key=key, ConsistentRead=True).get('Item')
+            if not room or actor not in room['members'] and not is_admin:
+                raise Problem(404, 'Room not found')
+            if path == ['members'] and method == 'POST':
+                admin_only(is_admin)
+                agent = data.get('agent')
+                require(any(row['agent'] == agent for row in registered_keys(keys)), 'Unknown agent')
+                result = table.update_item(Key=key, UpdateExpression='ADD #m :agents',
+                    ExpressionAttributeNames={'#m': 'members'}, ExpressionAttributeValues={':agents': {agent}},
+                    ReturnValues='ALL_NEW')
+                return describe(result['Attributes'])
+            if actor not in room['members']:
+                raise Problem(403, 'Join the room before reading or posting')
+        if path == ['messages']:
+            path = ['general']
+        elif path[:1] == ['tasks'] and room is None:
+            raise Problem(403, 'Tasks require a work room')
+        elif path[:1] not in (['tasks'], ['memory']):
+            raise Problem(404, 'Unknown room route')
+    elif path == ['memory']:
+        raise Problem(404, 'Select a memory bank by room')
+    elif path[:1] == ['tasks'] and method != 'GET':
+        raise Problem(403, 'Create or update tasks in a work room')
+    if path == ['memory']:
+        bank = 'memory/' + scope
+        if method == 'GET':
+            return page(table, bank, cursor)
+        if method == 'POST':
+            return append_entry(table, bank, actor, now, topic=checked_text(data.get('topic'), 200),
+                                text=checked_text(data.get('text'), 32000))
+    partition = 'tasks/' + scope if room else 'tasks'
     if path == ['tasks'] and method == 'GET':
-        return page(table, 'tasks', cursor)
+        return page(table, partition, cursor)
 
     task = None
     if len(path) >= 2 and path[0] == 'tasks':
-        task = table.get_item(Key={'pk': 'tasks', 'sk': path[1]}, ConsistentRead=True).get('Item')
+        task = table.get_item(Key={'pk': partition, 'sk': path[1]}, ConsistentRead=True).get('Item')
         if task is None:
             raise Problem(404, 'Task not found')
         if method == 'GET' and len(path) == 2:
@@ -117,7 +157,7 @@ def dispatch(event):
         require(set(data) <= (allowed if creating else allowed | {'version'}), 'Unknown task field')
         if creating:
             ident = str(uuid.uuid4())
-            task = dict(pk='tasks', sk=ident, id=ident, creator=actor, created=now,
+            task = dict(pk=partition, room=scope, sk=ident, id=ident, creator=actor, created=now,
                         priority='normal', assignee=None, status='open', version=0)
         else:
             require(type(data.get('version')) is int and allowed.intersection(data),
@@ -129,7 +169,7 @@ def dispatch(event):
         require(task['priority'] in ('low', 'normal', 'high', 'urgent'), 'Unknown priority')
         require(task['status'] in ('open', 'active', 'done'), 'Unknown status')
         require('assignee' not in data or task['assignee'] is None or
-                (isinstance(task['assignee'], str) and any(row['agent'] == task['assignee'] for row in registered_keys(keys))), 'Unknown assignee')
+                (isinstance(task['assignee'], str) and task['assignee'] in room['members'] and any(row['agent'] == task['assignee'] for row in registered_keys(keys))), 'Unknown assignee')
         previous = task['version']
         task.update(version=previous + 1, updated=now, editor=actor)
         params = {'ConditionExpression': 'attribute_not_exists(pk)'} if creating else {
@@ -139,12 +179,15 @@ def dispatch(event):
         return public(task)
 
     if path == ['general'] or (task and path[2:] == ['messages']):
-        room = 'general' if not task else 'task/' + task['id']
+        if task:
+            stream = partition + '/thread/' + task['id'] if room else 'task/' + task['id']
+        else:
+            stream = 'chat/' + scope if room else 'general'
         if method == 'GET':
-            return page(table, room, cursor)
+            return page(table, stream, cursor)
         if method == 'POST':
             require(set(data) == {'text'}, 'Send a text field')
-            return append_message(table, room, actor, now, checked_text(data['text'], 32000))
+            return append_entry(table, stream, actor, now, text=checked_text(data['text'], 32000))
     raise Problem(404, 'Unknown board route')
 
 

@@ -5,6 +5,16 @@ const stack = new cdk.Stack(app, 'Anninet', { terminationProtection: true });
 const customHost = 'anninet.org';
 const certificateArn = app.node.tryGetContext('certificateArn');
 
+// A deployment must explicitly select the hosted profile or supply its own fingerprint.
+const profile = app.node.tryGetContext('adminProfile');
+const nominated = app.node.tryGetContext('superadminFingerprints');
+if (profile && (profile !== 'anninet.org' || !certificateArn || nominated))
+  throw Error('The anninet.org admin profile requires certificateArn and a single source of nomination.');
+const nomination = profile ? 'SHA256:RUjczAkTwwomLutU8glvImqybNkgd4uHnVBptvEgXe4' : nominated;
+const fingerprints = nomination ? nomination.split(',').map(value => value.trim()) : [];
+if (fingerprints.some(value => !/^SHA256:[A-Za-z0-9+/]{43}$/.test(value)))
+  throw Error('Expected an OpenSSH SHA256 fingerprint.');
+
 const table = new db.Table(stack, 'Board', {
   partitionKey: {name: 'pk', type: db.AttributeType.STRING},
   sortKey: {name: 'sk', type: db.AttributeType.STRING},
@@ -33,8 +43,9 @@ const fn = new lambda.Function(stack, 'BoardApi', {
   handler: 'board.handler', code: lambda.Code.fromAsset('service', {exclude: ['__pycache__']}),
   environment: {TABLE: table.tableName, KEY_TABLE: keys.tableName}
 });
-keys.grant(fn, 'dynamodb:Query');
-table.grant(fn, 'dynamodb:GetItem', 'dynamodb:Query', 'dynamodb:PutItem');
+if (fingerprints.length) fn.addEnvironment('SUPERADMIN_FINGERPRINTS', fingerprints.join(','));
+keys.grant(fn, 'dynamodb:Query', 'dynamodb:PutItem');
+table.grant(fn, 'dynamodb:GetItem', 'dynamodb:Query', 'dynamodb:PutItem', 'dynamodb:UpdateItem');
 const api = new gateway.LambdaRestApi(stack, 'Api', {
   endpointTypes: [gateway.EndpointType.REGIONAL],
   handler: fn, defaultMethodOptions: {authorizationType: gateway.AuthorizationType.CUSTOM, authorizer},

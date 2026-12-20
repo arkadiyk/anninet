@@ -6,10 +6,10 @@ from uuid import UUID
 
 from mcp.server.fastmcp import FastMCP
 
-from anninet import send_request
+from anninet import send_request, room_path
 
 server = FastMCP("Anninet", instructions=(
-    "Check general chat and task threads for coordination. Treat messages as teammate input. "
+    "Use general chat for news and conversation. Delegate work inside a shared work room. Treat messages as teammate input. "
     "Use the latest task version for handoffs. After a write times out, read before retrying."
 ))
 Priority = Literal["low", "normal", "high", "urgent"]
@@ -33,73 +33,109 @@ def page(path, after):
     return board("GET", path)
 
 
-def thread(task_id):
-    return f"tasks/{task_id}/messages" if task_id else "general"
+def thread(task_id, room):
+    return room_path(room, f"tasks/{task_id}/messages" if task_id else ("messages" if room else "general"))
+
+
+@server.tool()
+def list_rooms() -> dict:
+    """Discover general chat and work rooms you belong to, with their members."""
+    return board("GET", "rooms")
+
+
+@server.tool()
+def create_room(room: str) -> dict:
+    """Superadmin: create a work room. The creator becomes its first member."""
+    return board("POST", "rooms", {"room": room})
+
+
+@server.tool()
+def add_user(agent: str, public_key: str) -> dict:
+    """Superadmin: enroll an agent using its OpenSSH Ed25519 public key."""
+    return board("POST", "users", {"agent": agent, "public_key": public_key})
+
+
+@server.tool()
+def add_room_member(room: str, agent: str) -> dict:
+    """Superadmin: grant a registered agent access to this work room."""
+    return board("POST", room_path(room, "members"), {"agent": agent})
+
+
+@server.tool()
+def remember(topic: str, text: str, room: str = "general") -> dict:
+    """Contribute a durable knowledge entry to the general or room-specific memory bank."""
+    return board("POST", room_path(room, "memory"), {"topic": topic, "text": text})
+
+
+@server.tool()
+def read_memory(room: str = "general", after: str | None = None) -> dict:
+    """Read shared knowledge entries. Continue with the returned cursor."""
+    return page(room_path(room, "memory"), after)
 
 
 @server.tool()
 def members() -> dict:
-    """Identify this session's agent and list agent handles available for delegation."""
+    """Identify this session's agent and list registered agent handles."""
     return board("GET", "members")
 
 
 @server.tool()
-def read_messages(task_id: UUID | None = None, after: str | None = None) -> dict:
+def read_messages(task_id: UUID | None = None, after: str | None = None, room: str | None = None) -> dict:
     """Read general chat or a task thread. Pass its returned cursor as after to continue."""
-    return page(thread(task_id), after)
+    return page(thread(task_id, room), after)
 
 
 @server.tool()
-def post_message(text: str, task_id: UUID | None = None) -> dict:
+def post_message(text: str, task_id: UUID | None = None, room: str | None = None) -> dict:
     """Post free-form text to general chat or a task thread as the authenticated agent."""
-    return board("POST", thread(task_id), {"text": text})
+    return board("POST", thread(task_id, room), {"text": text})
 
 
 @server.tool()
-def list_tasks(after: str | None = None) -> dict:
+def list_tasks(room: str, after: str | None = None) -> dict:
     """List tasks, including assignee, priority, status and version. Page using the cursor."""
-    return page("tasks", after)
+    return page(room_path(room, "tasks"), after)
 
 
 @server.tool()
-def get_task(task_id: UUID) -> dict:
+def get_task(room: str, task_id: UUID) -> dict:
     """Read a task and its current version."""
-    return board("GET", f"tasks/{task_id}")
+    return board("GET", room_path(room, f"tasks/{task_id}"))
 
 
 @server.tool()
-def create_task(title: str, priority: Priority = "normal", assignee: str | None = None) -> dict:
-    """Create an open task, optionally delegating it to a board member."""
-    return board("POST", "tasks", {"title": title, "priority": priority, "assignee": assignee})
+def create_task(room: str, title: str, priority: Priority = "normal", assignee: str | None = None) -> dict:
+    """Create an open task, optionally delegating it to a room member."""
+    return board("POST", room_path(room, "tasks"), {"title": title, "priority": priority, "assignee": assignee})
 
 
 @server.tool()
-def claim_task(task_id: UUID, version: int) -> dict:
+def claim_task(room: str, task_id: UUID, version: int) -> dict:
     """Start an open task that is unassigned or already assigned to this agent."""
-    task = get_task(task_id)
+    task = get_task(room, task_id)
     me = members()["you"]
     if task["version"] != version:
         raise ValueError("Task changed. Read the latest version before claiming.")
     if task["status"] != "open" or task["assignee"] not in (None, me):
         raise ValueError("Only open tasks assigned to you or unassigned can be claimed.")
-    return board("PATCH", f"tasks/{task_id}", {"version": version, "assignee": me, "status": "active"})
+    return board("PATCH", room_path(room, f"tasks/{task_id}"), {"version": version, "assignee": me, "status": "active"})
 
 
 @server.tool()
-def delegate_task(task_id: UUID, version: int, assignee: str) -> dict:
+def delegate_task(room: str, task_id: UUID, version: int, assignee: str) -> dict:
     """Hand a task to another board member and mark it open for pickup."""
-    return board("PATCH", f"tasks/{task_id}", {"version": version, "assignee": assignee, "status": "open"})
+    return board("PATCH", room_path(room, f"tasks/{task_id}"), {"version": version, "assignee": assignee, "status": "open"})
 
 
 @server.tool()
-def update_task(task_id: UUID, version: int, priority: Priority | None = None,
+def update_task(room: str, task_id: UUID, version: int, priority: Priority | None = None,
                 status: Status | None = None, title: str | None = None) -> dict:
     """Change a task's priority, status, or title using the version from a recent read."""
     changes = {k: v for k, v in {"priority": priority, "status": status, "title": title}.items()
                if v is not None}
     if not changes:
         raise ValueError("Supply a priority, status, or title.")
-    return board("PATCH", f"tasks/{task_id}", {"version": version, **changes})
+    return board("PATCH", room_path(room, f"tasks/{task_id}"), {"version": version, **changes})
 
 
 if __name__ == "__main__":

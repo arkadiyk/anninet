@@ -33,7 +33,7 @@ export async function authorize(event, findKey) {
         typeof payload.jti !== 'string' || !/^[0-9a-f]{32}$/.test(payload.jti) ||
         typeof payload.digest !== 'string' || !/^[0-9a-f]{64}$/.test(payload.digest)) throw Error();
   } catch { throw Error('Unauthorized'); }
-  return {principalId: row.agent, context: {digest: payload.digest, nonce: payload.jti, expires: payload.exp},
+  return {principalId: row.agent, context: {fingerprint: kid, digest: payload.digest, nonce: payload.jti, expires: payload.exp},
     policyDocument: {Version: '2012-10-17', Statement: [{
       Action: 'execute-api:Invoke', Effect: 'Allow', Resource: event.methodArn
     }]}};

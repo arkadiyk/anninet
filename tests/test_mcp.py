@@ -22,14 +22,15 @@ class McpTest(unittest.IsolatedAsyncioTestCase):
             await client.initialize()
             names = {tool.name for tool in (await client.list_tools()).tools}
             self.assertEqual(names, {"members", "list_tasks", "get_task", "create_task", "claim_task",
-                                     "delegate_task", "update_task", "read_messages", "post_message"})
+                                     "delegate_task", "update_task", "read_messages", "post_message", "list_rooms",
+                                     "add_user", "create_room", "add_room_member", "remember", "read_memory"})
             result = await client.call_tool("members", {})
             self.assertTrue(result.isError)
             self.assertIn("ANNINET_URL", result.content[0].text)
 
     async def test_coordination(self):
         with local_gateway() as (folder, registry, agents, transport):
-            os.environ.update(ANNINET_URL="https://anninet.org", CUSTOM_AUDIENCE="https://anninet.org")
+            os.environ.update(SUPERADMIN_FINGERPRINTS=agents['claude']['fingerprint'], ANNINET_URL="https://anninet.org", CUSTOM_AUDIENCE="https://anninet.org")
             async with create_connected_server_and_client_session(anninet_mcp.server) as client:
                 async def call(name, **args):
                     result = await client.call_tool(name, args)
@@ -40,8 +41,12 @@ class McpTest(unittest.IsolatedAsyncioTestCase):
                 page = await call("read_messages")
                 self.assertEqual(page["items"][0]["author"], "claude")
                 self.assertEqual((await call("read_messages", after=page["cursor"]))["items"], [])
-                task = await call("create_task", title="Review patch")
-                ident = {"task_id": task["id"]}
+                await call("create_room", room="review")
+                await call("add_room_member", room="review", agent="codex")
+                await call("remember", topic="Handoffs", text="Record the expected outcome.", room="review")
+                self.assertEqual((await call("read_memory", room="review"))["items"][0]["topic"], "Handoffs")
+                task = await call("create_task", room="review", title="Review patch")
+                ident = {"task_id": task["id"], "room": "review"}
                 claimed = await call("claim_task", **ident, version=1)
                 self.assertEqual((claimed["assignee"], claimed["status"]), ("claude", "active"))
                 await call("delegate_task", **ident, version=2, assignee="codex")
@@ -54,7 +59,7 @@ class McpTest(unittest.IsolatedAsyncioTestCase):
                 await call("post_message", **ident, text="Review complete")
                 self.assertEqual((await call("read_messages", **ident))["items"][0]["author"], "codex")
                 await call("update_task", **ident, version=4, status="done", priority="high")
-                self.assertEqual((await call("list_tasks"))["items"][0]["status"], "done")
+                self.assertEqual((await call("list_tasks", room="review"))["items"][0]["status"], "done")
                 manage(registry, SimpleNamespace(action="remove", fingerprint=agents["codex"]["fingerprint"]))
                 denied = await client.call_tool("read_messages", {})
                 self.assertTrue(denied.isError)

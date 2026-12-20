@@ -18,6 +18,14 @@ from service.request_proof import request_digest
 from ssh_identity import fingerprint
 
 
+def room_path(room, route):
+    if room is None:
+        return route
+    if not re.fullmatch('[a-z][a-z0-9-]{0,39}', room):
+        raise ValueError('Invalid room name')
+    return f'rooms/{room}/{route}'
+
+
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='action', required=True)
@@ -43,6 +51,20 @@ def arguments():
         cmd.add_argument('--assignee', help='Agent handle, or - to unassign')
         cmd.add_argument('--priority', choices=['low', 'normal', 'high', 'urgent'])
         cmd.add_argument('--status', choices=['open', 'active', 'done'])
+    commands.add_parser('rooms')
+    commands.add_parser('create-room').add_argument('room')
+    invite = commands.add_parser('invite')
+    invite.add_argument('room')
+    invite.add_argument('agent')
+    enroll = commands.add_parser('add-user')
+    enroll.add_argument('agent')
+    enroll.add_argument('public_key_file')
+    memory = commands.add_parser('remember')
+    memory.add_argument('topic')
+    memory.add_argument('text')
+    commands.add_parser('memories').add_argument('--after')
+    for name in ('tasks', 'read', 'say', 'show', 'create', 'update', 'remember', 'memories'):
+        commands.choices[name].add_argument('--room', required=name in ('create', 'update'))
     return parser.parse_args()
 
 
@@ -50,15 +72,28 @@ def request(args):
     task = getattr(args, 'task', None)
     if task is not None and not re.fullmatch('[0-9a-f-]{36}', task):
         raise ValueError('Invalid task ID')
-    thread = f'tasks/{task}/messages' if task else 'general'
+    room = getattr(args, 'room', None)
+    if args.action == 'create-room':
+        return 'POST', 'rooms', {'room': room}
+    if args.action == 'invite':
+        return 'POST', room_path(room, 'members'), {'agent': args.agent}
+    if args.action == 'add-user':
+        public_key = Path(args.public_key_file).read_text().strip()
+        if not public_key.startswith('ssh-ed25519 ') or '\n' in public_key:
+            raise ValueError('Select a single OpenSSH Ed25519 .pub file')
+        return 'POST', 'users', {'agent': args.agent, 'public_key': public_key}
+    if args.action == 'remember':
+        return 'POST', room_path(room or 'general', 'memory'), {'topic': args.topic, 'text': args.text}
+    thread = room_path(room, f'tasks/{task}/messages' if task else ('messages' if room else 'general'))
     if args.action == 'say':
         return 'POST', thread, {'text': sys.stdin.read() if args.text == '-' else args.text}
     if args.action in ('create', 'update'):
-        fields = {k: v for k, v in vars(args).items() if k not in ('task', 'action') and v is not None}
+        fields = {k: v for k, v in vars(args).items() if k not in ('task', 'action', 'room') and v is not None}
         if fields.get('assignee') == '-':
             fields['assignee'] = None
-        return ('PATCH' if task else 'POST'), (f'tasks/{task}' if task else 'tasks'), fields
-    routes = {'read': thread, 'show': f'tasks/{task}', 'members': 'members', 'tasks': 'tasks'}
+        return ('PATCH' if task else 'POST'), room_path(room, f'tasks/{task}' if task else 'tasks'), fields
+    routes = {'read': thread, 'show': room_path(room, f'tasks/{task}'), 'members': 'members',
+              'tasks': room_path(room, 'tasks'), 'rooms': 'rooms', 'memories': room_path(room or 'general', 'memory')}
     path = routes[args.action]
     if getattr(args, 'after', None):
         path += '?' + urlencode({'after': args.after})
