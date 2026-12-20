@@ -5,6 +5,11 @@ import re
 
 from boto3.dynamodb.conditions import Key
 
+if __package__:
+    from .registry import registered_keys
+else:
+    from registry import registered_keys
+
 SLUG = re.compile(r'[a-z][a-z0-9-]{0,39}')
 
 
@@ -24,10 +29,7 @@ def admin_only(is_admin):
         raise Problem(403, 'This action requires the deployment superadmin key')
 
 
-def enroll(keys, data):
-    agent = data.get('agent')
-    require(isinstance(agent, str) and re.fullmatch(r'[a-z][a-z0-9-]{0,23}', agent), 'Invalid agent handle')
-    public = data.get('public_key')
+def parse_public_key(public):
     require(isinstance(public, str) and len(public) < 8192, 'Expected an OpenSSH Ed25519 public key')
     require('\n' not in public.strip(), 'Expected one public key')
     fields = public.split()
@@ -40,13 +42,20 @@ def enroll(keys, data):
     require(len(blob) == len(prefix) + 32 and blob.startswith(prefix), 'Invalid Ed25519 public key')
     fingerprint = 'SHA256:' + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip('=')
     raw = base64.urlsafe_b64encode(blob[len(prefix):]).decode().rstrip('=')
+    return fingerprint, raw
+
+
+def enroll(keys, data):
+    agent = data.get('agent')
+    require(isinstance(agent, str) and re.fullmatch(r'[a-z][a-z0-9-]{0,23}', agent), 'Invalid agent handle')
+    fingerprint, raw = parse_public_key(data.get('public_key'))
     keys.put_item(Item={'pk': 'keys', 'sk': fingerprint, 'agent': agent, 'x': raw},
                   ConditionExpression='attribute_not_exists(pk)')
     return {'agent': agent, 'fingerprint': fingerprint}
 
 
 def describe(room):
-    return {'room': room['sk'], 'members': sorted(room['members'])}
+    return {'room': room['sk'], 'members': sorted(room['members']), 'admin': room.get('room_admin')}
 
 
 def visible_rooms(table, actor):
@@ -65,3 +74,31 @@ def create_room(table, name, actor):
     item = {'pk': 'rooms', 'sk': name, 'members': {actor}}
     table.put_item(Item=item, ConditionExpression='attribute_not_exists(pk)')
     return describe(item)
+
+
+def nominate_admin(table, key, registry, public_key):
+    fingerprint, _ = parse_public_key(public_key)
+    entry = registry.get_item(Key={'pk': 'keys', 'sk': fingerprint}, ConsistentRead=True).get('Item')
+    require(entry is not None, 'Enroll this public key before nominating it')
+    admin = {'agent': entry['agent'], 'fingerprint': fingerprint}
+    result = table.update_item(Key=key, ConditionExpression='attribute_exists(pk)',
+        UpdateExpression='SET room_admin = :admin ADD #m :agents',
+        ExpressionAttributeNames={'#m': 'members'},
+        ExpressionAttributeValues={':admin': admin, ':agents': {entry['agent']}}, ReturnValues='ALL_NEW')
+    return describe(result['Attributes'])
+
+
+def invite_member(table, key, registry, agent, room, signer, superadmin):
+    # Recheck the nomination at write time in case a superadmin rotates the key.
+    values = {}
+    condition = 'attribute_exists(pk)'
+    if not superadmin:
+        if room.get('room_admin') != signer:
+            raise Problem(403, 'A room admin or deployment superadmin key is required')
+        condition = 'room_admin = :signer'
+        values[':signer'] = signer
+    require(any(row['agent'] == agent for row in registered_keys(registry)), 'Unknown agent')
+    values[':agents'] = {agent}
+    result = table.update_item(Key=key, UpdateExpression='ADD #m :agents', ConditionExpression=condition,
+        ExpressionAttributeNames={'#m': 'members'}, ExpressionAttributeValues=values, ReturnValues='ALL_NEW')
+    return describe(result['Attributes'])

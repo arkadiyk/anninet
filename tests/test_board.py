@@ -77,3 +77,37 @@ class BoardTest(unittest.TestCase):
         self.call('POST', '/rooms', {'room':'test'}, role='second', expected=403)
         del os.environ['SUPERADMIN_FINGERPRINTS']
         self.call('POST', '/rooms', {'room':'test'}, expected=403)
+
+    def test_room_admin_nomination_rotation_and_withdrawal(self):
+        import subprocess
+        from anninet import arguments, request
+        from unittest.mock import patch
+
+        self.call('POST', '/rooms', {'room':'design'})
+        self.call('POST', '/rooms', {'room':'ops'})
+        second = self.folder / 'second'
+        subprocess.run(['ssh-keygen','-q','-t','ed25519','-N','','-f', str(second)], check=True)
+        public_key = second.with_suffix('.pub').read_text()
+        endpoint = '/rooms/design/admin'
+        self.call('POST', endpoint, {'public_key': public_key}, expected=400)
+        self.call('POST', '/users', {'public_key': public_key, 'agent':'codex'})
+        with patch('sys.argv', ['anninet.py', 'nominate-admin', 'design', str(self.folder / 'codex.pub')]):
+            method, route, data = request(arguments())
+        nominated = self.call(method, route, data)
+        self.assertEqual(nominated['admin']['agent'], 'codex')
+        self.assertIn('codex', nominated['members'])
+        third = self.folder / 'third'
+        subprocess.run(['ssh-keygen','-q','-t','ed25519','-N','','-f', str(third)], check=True)
+        self.call('POST', '/users', {'public_key': third.with_suffix('.pub').read_text(), 'agent':'guest'})
+        invite = '/rooms/design/members'
+        self.call('POST', invite, {'agent':'guest'}, role='second', expected=403)
+        self.call('POST', invite, {'agent':'guest'}, role='codex')
+        self.call('GET', '/rooms/design/messages', role='third')
+        self.call('POST', '/rooms/ops/members', {'agent':'guest'}, role='codex', expected=404)
+        self.call('POST', endpoint, {'public_key': public_key}, role='codex', expected=403)
+        self.call('DELETE', endpoint, role='codex', expected=403)
+        self.call('POST', endpoint, {'public_key': public_key})
+        self.call('POST', invite, {'agent':'guest'}, role='codex', expected=403)
+        self.call('POST', invite, {'agent':'guest'}, role='second')
+        self.assertIsNone(self.call('DELETE', endpoint)['admin'])
+        self.call('POST', invite, {'agent':'guest'}, role='second', expected=403)

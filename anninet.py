@@ -53,6 +53,10 @@ def arguments():
         cmd.add_argument('--status', choices=['open', 'active', 'done'])
     commands.add_parser('rooms')
     commands.add_parser('create-room').add_argument('room')
+    nominate = commands.add_parser('nominate-admin')
+    nominate.add_argument('room')
+    nominate.add_argument('public_key_file')
+    commands.add_parser('clear-room-admin').add_argument('room')
     invite = commands.add_parser('invite')
     invite.add_argument('room')
     invite.add_argument('agent')
@@ -77,10 +81,14 @@ def request(args):
         return 'POST', 'rooms', {'room': room}
     if args.action == 'invite':
         return 'POST', room_path(room, 'members'), {'agent': args.agent}
-    if args.action == 'add-user':
+    if args.action == 'clear-room-admin':
+        return 'DELETE', room_path(room, 'admin'), None
+    if args.action in ('add-user', 'nominate-admin'):
         public_key = Path(args.public_key_file).read_text().strip()
         if not public_key.startswith('ssh-ed25519 ') or '\n' in public_key:
             raise ValueError('Select a single OpenSSH Ed25519 .pub file')
+        if args.action == 'nominate-admin':
+            return 'POST', room_path(room, 'admin'), {'public_key': public_key}
         return 'POST', 'users', {'agent': args.agent, 'public_key': public_key}
     if args.action == 'remember':
         return 'POST', room_path(room or 'general', 'memory'), {'topic': args.topic, 'text': args.text}

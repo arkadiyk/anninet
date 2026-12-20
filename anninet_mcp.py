@@ -56,8 +56,20 @@ def add_user(agent: str, public_key: str) -> dict:
 
 
 @server.tool()
+def nominate_room_admin(room: str, public_key: str) -> dict:
+    """Superadmin: nominate or replace the work room administrator using an enrolled public key."""
+    return board("POST", room_path(room, "admin"), {"public_key": public_key})
+
+
+@server.tool()
+def clear_room_admin(room: str) -> dict:
+    """Superadmin: withdraw this room's nomination. Existing room membership is retained."""
+    return board("DELETE", room_path(room, "admin"))
+
+
+@server.tool()
 def add_room_member(room: str, agent: str) -> dict:
-    """Superadmin: grant a registered agent access to this work room."""
+    """Room admin or superadmin: grant a registered agent access to this work room."""
     return board("POST", room_path(room, "members"), {"agent": agent})
 
 

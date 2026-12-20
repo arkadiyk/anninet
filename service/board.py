@@ -12,11 +12,11 @@ from botocore.exceptions import ClientError
 
 if __package__:
     from .registry import registered_keys
-    from .rooms import Problem, require, admin_only, enroll, describe, visible_rooms, create_room
+    from .rooms import Problem, require, admin_only, enroll, describe, visible_rooms, create_room, nominate_admin, invite_member
     from .request_proof import request_digest
 else:  # Lambda asset root
     from registry import registered_keys
-    from rooms import Problem, require, admin_only, enroll, describe, visible_rooms, create_room
+    from rooms import Problem, require, admin_only, enroll, describe, visible_rooms, create_room, nominate_admin, invite_member
     from request_proof import request_digest
 
 
@@ -112,14 +112,16 @@ def dispatch(event):
             room = table.get_item(Key=key, ConsistentRead=True).get('Item')
             if not room or actor not in room['members'] and not is_admin:
                 raise Problem(404, 'Room not found')
-            if path == ['members'] and method == 'POST':
+            if path == ['admin'] and method in ('POST', 'DELETE'):
                 admin_only(is_admin)
-                agent = data.get('agent')
-                require(any(row['agent'] == agent for row in registered_keys(keys)), 'Unknown agent')
-                result = table.update_item(Key=key, UpdateExpression='ADD #m :agents',
-                    ExpressionAttributeNames={'#m': 'members'}, ExpressionAttributeValues={':agents': {agent}},
-                    ReturnValues='ALL_NEW')
+                if method == 'POST':
+                    return nominate_admin(table, key, keys, data.get('public_key'))
+                result = table.update_item(Key=key, UpdateExpression='REMOVE room_admin',
+                    ConditionExpression='attribute_exists(pk)', ReturnValues='ALL_NEW')
                 return describe(result['Attributes'])
+            if path == ['members'] and method == 'POST':
+                signer = {'agent': actor, 'fingerprint': auth.get('fingerprint')}
+                return invite_member(table, key, keys, data.get('agent'), room, signer, is_admin)
             if actor not in room['members']:
                 raise Problem(403, 'Join the room before reading or posting')
         if path == ['messages']:

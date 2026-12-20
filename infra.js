@@ -44,7 +44,7 @@ const fn = new lambda.Function(stack, 'BoardApi', {
   environment: {TABLE: table.tableName, KEY_TABLE: keys.tableName}
 });
 if (fingerprints.length) fn.addEnvironment('SUPERADMIN_FINGERPRINTS', fingerprints.join(','));
-keys.grant(fn, 'dynamodb:Query', 'dynamodb:PutItem');
+keys.grant(fn, 'dynamodb:GetItem', 'dynamodb:Query', 'dynamodb:PutItem');
 table.grant(fn, 'dynamodb:GetItem', 'dynamodb:Query', 'dynamodb:PutItem', 'dynamodb:UpdateItem');
 const api = new gateway.LambdaRestApi(stack, 'Api', {
   endpointTypes: [gateway.EndpointType.REGIONAL],
