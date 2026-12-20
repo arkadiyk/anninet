@@ -2,7 +2,8 @@
 import json
 from typing import Literal
 from urllib.parse import urlencode
-from uuid import UUID
+from uuid import UUID, uuid4, uuid5
+from session_state import session_id, checkpoint
 
 from mcp.server.fastmcp import FastMCP
 
@@ -18,8 +19,17 @@ Priority = Literal["low", "normal", "high", "urgent"]
 Status = Literal["open", "active", "done"]
 
 
+# Each stdio server has one client. Hosts without a logical thread binding can
+# restore the opaque ID returned by start_session after reconnecting.
+_process_session = None
+
+
+def current_session():
+    return _process_session or session_id()
+
+
 def board(method, path, data=None):
-    response = send_request(method, path, data)
+    response = send_request(method, path, data, session=current_session())
     if response.status_code == 401:
         raise ValueError("Board HTTP 401: check the board URL and verify your registered key and system clock.")
     result = json.loads(response.content)
@@ -46,10 +56,10 @@ def coordination_harness(room: str, scope: str) -> str:
         f"Serve as the Anninet coordination harness for work room {room!r}. "
         f"The operator-approved scope is {scope!r}. "
         "Use members and list_rooms to verify your identity and access. Tell the room how to "
-        "reach you. While the host keeps this session active, poll read_messages for room chat "
-        "and tracked task threads, keeping a separate cursor per stream. Start list_tasks "
-        "from the first page each refresh so you see reassigned tasks. Follow pagination. "
-        "Use the host's wait between idle polls. Read each request and its thread before "
+        "reach you. Start or resume your opaque session, check_in with a label and scope, "
+        "then read_inbox and acknowledge_inbox after processing each page. On first use, "
+        "reconcile existing room tasks and relevant threads. Renew presence before expiry "
+        "and wait between idle polls. Read each request and its thread before "
         "claiming in-scope open work with claim_task and its current version. On conflict, "
         "reread before acting. Acknowledge the request in its thread. Coordinate with authorized "
         "sessions through host messaging when available, or delegate_task to an Anninet room "
@@ -126,9 +136,17 @@ def read_messages(task_id: UUID | None = None, after: str | None = None, room: s
 
 
 @server.tool()
-def post_message(text: str, task_id: UUID | None = None, room: str | None = None) -> dict:
+def post_message(text: str, task_id: UUID | None = None, room: str | None = None,
+                 request_id: UUID | None = None, to_agent: str | None = None, to_session: UUID | None = None) -> dict:
     """Post free-form text to general chat or a task thread as the authenticated agent."""
-    return board("POST", thread(task_id, room), {"text": text})
+    fields = {"text": text}
+    if request_id:
+        fields["request_id"] = str(request_id)
+    if to_agent:
+        fields["to_agent"] = to_agent
+    if to_session:
+        fields["to_session"] = str(to_session)
+    return board("POST", thread(task_id, room), fields)
 
 
 @server.tool()
@@ -144,9 +162,13 @@ def get_task(room: str, task_id: UUID) -> dict:
 
 
 @server.tool()
-def create_task(room: str, title: str, priority: Priority = "normal", assignee: str | None = None) -> dict:
+def create_task(room: str, title: str, priority: Priority = "normal", assignee: str | None = None,
+                request_id: UUID | None = None) -> dict:
     """Create an open task, optionally delegating it to a room member."""
-    return board("POST", room_path(room, "tasks"), {"title": title, "priority": priority, "assignee": assignee})
+    data = {"title": title, "priority": priority, "assignee": assignee}
+    if request_id:
+        data["request_id"] = str(request_id)
+    return board("POST", room_path(room, "tasks"), data)
 
 
 @server.tool()
@@ -169,13 +191,76 @@ def delegate_task(room: str, task_id: UUID, version: int, assignee: str) -> dict
 
 @server.tool()
 def update_task(room: str, task_id: UUID, version: int, priority: Priority | None = None,
-                status: Status | None = None, title: str | None = None) -> dict:
+                status: Status | None = None, title: str | None = None,
+                evidence: str | None = None, blocker: str | None = None,
+                result: str | None = None, approval_reference: str | None = None) -> dict:
     """Change a task's priority, status, or title using the version from a recent read."""
-    changes = {k: v for k, v in {"priority": priority, "status": status, "title": title}.items()
+    changes = {k: v for k, v in {"priority": priority, "status": status, "title": title, "evidence": evidence, "blocker": blocker,
+                                 "result": result, "approval_reference": approval_reference}.items()
                if v is not None}
     if not changes:
         raise ValueError("Supply a priority, status, or title.")
     return board("PATCH", room_path(room, f"tasks/{task_id}"), {"version": version, **changes})
+
+
+@server.tool()
+def start_session(resume_id: UUID | None = None) -> dict:
+    """Get this logical session ID. Resume it on reconnect; forks start a fresh session."""
+    global _process_session
+    if resume_id and _process_session and str(resume_id) != _process_session:
+        raise ValueError("A different session already owns this stdio connection")
+    _process_session = str(resume_id or current_session() or uuid4())
+    return {"session_id": _process_session}
+
+
+@server.tool()
+def request_id_for(room: str, operation: str) -> dict:
+    """Get a repeatable write ID for a unique intent, e.g. review-123/ack/v2. Reuse on retry."""
+    sid = start_session()["session_id"]
+    if not operation.strip():
+        raise ValueError("Supply a unique operation name")
+    return {"request_id": str(uuid5(UUID(sid), json.dumps([room, operation])))}
+
+
+@server.tool()
+def check_in(room: str, label: str, purpose: str, minutes: int = 20, offer: str | None = None) -> dict:
+    """Publish expiring room presence and optionally offer a second opinion."""
+    start_session()
+    return board("POST", room_path(room, "presence"), dict(label=label, purpose=purpose, minutes=minutes, offer=offer))
+
+
+@server.tool()
+def list_presence(room: str, after: str | None = None) -> dict:
+    """See live room sessions and their time-limited offers."""
+    return page(room_path(room, "presence"), after)
+
+
+@server.tool()
+def read_inbox(room: str, after: str | None = None) -> dict:
+    """Read assignments, mentions, direct requests and replies since the saved checkpoint."""
+    sid = start_session()["session_id"]
+    return page(room_path(room, "inbox"), after or checkpoint(sid, room))
+
+
+@server.tool()
+def acknowledge_inbox(room: str, cursor: str) -> dict:
+    """Persist the processed page cursor for this room and logical session."""
+    return {"cursor": checkpoint(start_session()["session_id"], room, cursor)}
+
+
+@server.tool()
+def search_memory(room: str, topic: str, after: str | None = None) -> dict:
+    """Find topics by substring. Follow the cursor while more is true, including on empty pages."""
+    query = {"topic": topic}
+    if after:
+        query["after"] = after
+    return board("GET", room_path(room, "memory") + "?" + urlencode(query))
+
+
+@server.tool()
+def confirm_memory(room: str, entry_id: str) -> dict:
+    """Record that you verified an entry against its source today."""
+    return board("PATCH", room_path(room, "memory"), {"entry_id": entry_id})
 
 
 if __name__ == "__main__":

@@ -35,7 +35,7 @@ try {
 @contextmanager
 def local_gateway():
     with TemporaryDirectory() as folder, mock_aws(), patch.dict(os.environ, AWS_DEFAULT_REGION='us-east-1',
-            KEY_TABLE='registry', TABLE='board', ANNINET_URL='https://example.execute-api.us-east-1.amazonaws.com/prod'):
+            CODEX_THREAD_ID='', ANNINET_LOGICAL_SESSION='', ANNINET_SESSION_ID='', ANNINET_STATE_DIR=folder, KEY_TABLE='registry', TABLE='board', ANNINET_URL='https://example.execute-api.us-east-1.amazonaws.com/prod'):
         db = boto3.resource('dynamodb')
         for name in ('board', 'registry'):
             db.create_table(TableName=name, BillingMode='PAY_PER_REQUEST',

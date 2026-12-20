@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import time
 import uuid
 from datetime import datetime, timezone
@@ -12,10 +13,12 @@ from botocore.exceptions import ClientError
 
 
 if __package__:
+    from .journal import write, retry_receipt, opaque_id, public
     from .registry import registered_keys
     from .rooms import Problem, require, admin_only, enroll, describe, visible_rooms, create_room, nominate_admin, invite_member, remove_member
     from .request_proof import request_digest
 else:  # Lambda asset root
+    from journal import write, retry_receipt, opaque_id, public
     from registry import registered_keys
     from rooms import Problem, require, admin_only, enroll, describe, visible_rooms, create_room, nominate_admin, invite_member, remove_member
     from request_proof import request_digest
@@ -27,10 +30,6 @@ def checked_text(value, maximum):
     return value
 
 
-def public(item):
-    return {k: v for k, v in item.items() if k not in ('pk', 'sk')}
-
-
 def page(table, partition, cursor):
     condition = Key('pk').eq(partition)
     if cursor:
@@ -38,25 +37,9 @@ def page(table, partition, cursor):
         condition &= Key('sk').gt(cursor)
     result = table.query(KeyConditionExpression=condition, Limit=50, ConsistentRead=True)
     items = result['Items']
-    return {'items': [public(item) for item in items],
+    return {'items': [dict(public(item), entry_id=item['sk']) for item in items],
             'cursor': items[-1]['sk'] if items else cursor,
             'more': bool(result.get('LastEvaluatedKey'))}
-
-
-def append_entry(table, room, actor, now, **fields):
-    # Claim the next sequence atomically so polling agents cannot miss a late write.
-    for _ in range(5):
-        latest = table.query(KeyConditionExpression=Key('pk').eq(room), Limit=1,
-                             ScanIndexForward=False, ConsistentRead=True)['Items']
-        sequence = int(latest[0]['sk']) + 1 if latest else 1
-        item = dict(pk=room, sk=f'{sequence:020d}', author=actor, created=now, **fields)
-        try:
-            table.put_item(Item=item, ConditionExpression='attribute_not_exists(pk)')
-            return public(item)
-        except ClientError as error:
-            if error.response['Error']['Code'] != 'ConditionalCheckFailedException':
-                raise
-    raise Problem(409, 'Another agent is posting. Retry this message.')
 
 
 def dispatch(event):
@@ -103,6 +86,9 @@ def dispatch(event):
             admin_only(is_admin)
             return create_room(table, data.get('room'), actor)
 
+    session = query.get('session')
+    session = opaque_id(session) if session else None
+    attribution = {'session_id': session} if session else {}
     room = None
     scope = 'general'
     if path[:1] == ['rooms'] and len(path) >= 2:
@@ -128,6 +114,37 @@ def dispatch(event):
                 return invite_member(table, key, keys, data.get('agent'), room, signer, is_admin)
             if actor not in room.get('members', set()):
                 raise Problem(403, 'Join the room before reading or posting')
+        if room and path == ['presence']:
+            stream = 'presence/' + scope
+            if method == 'POST':
+                require(session and set(data) <= {'label', 'purpose', 'minutes', 'offer'}, 'Check in with session, label and purpose')
+                minutes = data.get('minutes', 20)
+                require(type(minutes) is int and 1 <= minutes <= 120, 'Choose 1 to 120 minutes')
+                row = dict(pk=stream, sk=actor + '/' + attribution['session_id'], agent=actor, **attribution,
+                           label=checked_text(data.get('label'), 80), purpose=checked_text(data.get('purpose'), 300),
+                           checked_in=now, expires=int(time.time()) + 60 * minutes)
+                if data.get('offer'):
+                    row['offer'] = checked_text(data['offer'], 300)
+                table.put_item(Item=row)
+                return public(row)
+            if method == 'GET':
+                result = page(table, stream, cursor)
+                result['items'] = [i for i in result['items'] if i['expires'] > time.time() and i['agent'] in room['members']]
+                return result
+        if room and path == ['inbox'] and method == 'GET':
+            result = page(table, 'events/' + scope, cursor)
+            visible = []
+            for item in result['items']:
+                reasons = item.pop('recipients', {})
+                if actor in reasons and (not item.get('to_session') or item['to_session'] == session):
+                    visible.append(dict(item, reason=reasons[actor]))
+            result['items'] = visible
+            return result
+        if room and session and method in ('POST', 'PATCH'):
+            presence = table.get_item(Key={'pk': 'presence/' + scope, 'sk': actor + '/' + attribution['session_id']},
+                                      ConsistentRead=True).get('Item')
+            if presence and presence['expires'] > time.time():
+                attribution['session_label'] = presence['label']
         if path == ['messages']:
             path = ['general']
         elif path[:1] == ['tasks'] and room is None:
@@ -141,10 +158,22 @@ def dispatch(event):
     if path == ['memory']:
         bank = 'memory/' + scope
         if method == 'GET':
-            return page(table, bank, cursor)
+            result = page(table, bank, cursor)
+            if query.get('topic'):
+                topic = checked_text(query['topic'], 200).casefold()
+                result['items'] = [i for i in result['items'] if topic in i['topic'].casefold()]
+            return result
+        if method == 'PATCH':
+            entry = checked_text(data.get('entry_id'), 20)
+            require(re.fullmatch(r'[0-9]{20}', entry), 'Invalid memory entry')
+            result = table.update_item(Key={'pk': bank, 'sk': entry}, ConditionExpression='attribute_exists(pk)',
+                UpdateExpression='SET confirmed_at = :t, confirmed_by = :a',
+                ExpressionAttributeValues={':t': now, ':a': actor}, ReturnValues='ALL_NEW')
+            return dict(public(result['Attributes']), entry_id=entry)
         if method == 'POST':
-            return append_entry(table, bank, actor, now, topic=checked_text(data.get('topic'), 200),
-                                text=checked_text(data.get('text'), 32000))
+            entry = dict(pk=bank, author=actor, created=now, topic=checked_text(data.get('topic'), 200),
+                         text=checked_text(data.get('text'), 32000), **attribution)
+            return write(table, entry, ordered=True)
     partition = 'tasks/' + scope if room else 'tasks'
     if path == ['tasks'] and method == 'GET':
         return page(table, partition, cursor)
@@ -159,12 +188,17 @@ def dispatch(event):
 
     if (path == ['tasks'] and method == 'POST') or (task and len(path) == 2 and method == 'PATCH'):
         creating = task is None
-        allowed = {'title', 'priority', 'assignee', 'status'}
+        receipt = retry_receipt(data, actor, event['path']) if creating else None
+        allowed = {'title', 'priority', 'assignee', 'status', 'evidence', 'blocker', 'result', 'approval_reference'}
         require(set(data) <= (allowed if creating else allowed | {'version'}), 'Unknown task field')
         if creating:
             ident = str(uuid.uuid4())
             task = dict(pk=partition, room=scope, sk=ident, id=ident, creator=actor, created=now,
                         priority='normal', assignee=None, status='open', version=0)
+            if session:
+                task['creator_session'] = attribution['session_id']
+                if 'session_label' in attribution:
+                    task['creator_label'] = attribution['session_label']
         else:
             require(type(data.get('version')) is int and allowed.intersection(data),
                     'Include the current integer version and a changed field')
@@ -176,13 +210,27 @@ def dispatch(event):
         require(task['status'] in ('open', 'active', 'done'), 'Unknown status')
         require('assignee' not in data or task['assignee'] is None or
                 (isinstance(task['assignee'], str) and task['assignee'] in room.get('members', set()) and any(row['agent'] == task['assignee'] for row in registered_keys(keys))), 'Unknown assignee')
+        for field in ('evidence', 'blocker', 'result', 'approval_reference'):
+            if field in data:
+                require(isinstance(data[field], str) and len(data[field]) <= 1000, 'Invalid ' + field)
+        task.pop('editor_session', None)
+        task.pop('editor_label', None)
+        if session:
+            if 'session_label' in attribution:
+                task['editor_label'] = attribution['session_label']
+            task['editor_session'] = attribution['session_id']
+        if data.get('status') == 'open' or 'assignee' in data:
+            task.pop('claimed_session', None)
+        if session and data.get('status') == 'active' and task.get('assignee') == actor:
+            task['claimed_session'] = session
         previous = task['version']
         task.update(version=previous + 1, updated=now, editor=actor)
-        params = {'ConditionExpression': 'attribute_not_exists(pk)'} if creating else {
-            'ConditionExpression': '#v = :old', 'ExpressionAttributeNames': {'#v': 'version'},
-            'ExpressionAttributeValues': {':old': previous}}
-        table.put_item(Item=task, **params)
-        return public(task)
+        recipients = {task['creator']: 'task update'}
+        if task.get('assignee'):
+            recipients[task['assignee']] = 'assignment' if creating or 'assignee' in data else 'task update'
+        notice = dict(pk='events/' + scope, task_id=task['id'], title=task['title'], status=task['status'],
+                      author=actor, created=now, recipients=recipients, **attribution)
+        return write(table, task, previous=None if creating else previous, event=notice, receipt=receipt)
 
     if path == ['general'] or (task and path[2:] == ['messages']):
         if task:
@@ -190,10 +238,37 @@ def dispatch(event):
         else:
             stream = 'chat/' + scope if room else 'general'
         if method == 'GET':
-            return page(table, stream, cursor)
+            result = page(table, stream, cursor)
+            if task:
+                result['task'] = public(task)
+            return result
         if method == 'POST':
-            require(set(data) == {'text'}, 'Send a text field')
-            return append_entry(table, stream, actor, now, text=checked_text(data['text'], 32000))
+            receipt = retry_receipt(data, actor, event['path'])
+            require(set(data) <= {'text', 'to_agent', 'to_session'}, 'Unknown message field')
+            message = checked_text(data.get('text'), 32000)
+            row = dict(pk=stream, author=actor, created=now, text=message, **attribution)
+            recipients = {}
+            if task:
+                recipients.update({a: 'thread reply' for a in (task['creator'], task.get('assignee')) if a})
+            if room:
+                for name in re.findall(r'(?<![\w@-])@([a-z][a-z0-9-]{0,23})(?![\w-])', message):
+                    if name in room['members']:
+                        recipients[name] = 'mention'
+            if 'to_agent' in data:
+                target = checked_text(data['to_agent'], 24)
+                require(room and target in room['members'], 'Recipient must belong to this work room')
+                recipients[target] = 'direct request'
+                row['to_agent'] = target
+            if 'to_session' in data:
+                require('to_agent' in row, 'Include the session owner as to_agent')
+                row['to_session'] = opaque_id(data['to_session'])
+                recipients = {row['to_agent']: 'session reply'}
+            notice = None
+            if room and recipients:
+                notice = dict(row, pk='events/' + scope, recipients=recipients)
+                if task:
+                    notice['task_id'] = task['id']
+            return write(table, row, ordered=True, event=notice, receipt=receipt)
     raise Problem(404, 'Unknown board route')
 
 

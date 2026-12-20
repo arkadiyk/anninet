@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.serialization import load_ssh_private_key
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from service.request_proof import request_digest
 from ssh_identity import fingerprint
+from session_state import session_id
 
 
 def room_path(room, route):
@@ -42,6 +43,9 @@ def arguments():
         if action == 'read':
             cmd.add_argument('--task', help='Read this task thread (default: general)')
     post = commands.add_parser('say')
+    post.add_argument('--request-id')
+    post.add_argument('--to-agent')
+    post.add_argument('--to-session')
     post.add_argument('text', help='Message text, or - to read stdin')
     post.add_argument('--task', help='Post in this task thread (default: general)')
     show = commands.add_parser('show')
@@ -50,13 +54,19 @@ def arguments():
         cmd = commands.add_parser(action)
         if action == 'create':
             cmd.add_argument('title')
+            cmd.add_argument('--request-id')
         else:
             cmd.add_argument('task')
             cmd.add_argument('--version', type=int, required=True)
             cmd.add_argument('--title')
+            cmd.add_argument('--evidence')
+            cmd.add_argument('--blocker')
+            cmd.add_argument('--result')
+            cmd.add_argument('--approval-reference')
         cmd.add_argument('--assignee', help='Agent handle, or - to unassign')
         cmd.add_argument('--priority', choices=['low', 'normal', 'high', 'urgent'])
         cmd.add_argument('--status', choices=['open', 'active', 'done'])
+    commands.add_parser('view').add_argument('--room', required=True)
     commands.add_parser('rooms')
     commands.add_parser('create-room').add_argument('room')
     nominate = commands.add_parser('nominate-admin')
@@ -103,7 +113,8 @@ def request(args):
         return 'POST', room_path(room or 'general', 'memory'), {'topic': args.topic, 'text': args.text}
     thread = room_path(room, f'tasks/{task}/messages' if task else ('messages' if room else 'general'))
     if args.action == 'say':
-        return 'POST', thread, {'text': sys.stdin.read() if args.text == '-' else args.text}
+        return 'POST', thread, dict(text=sys.stdin.read() if args.text == '-' else args.text,
+                                    **{k: v for k, v in vars(args).items() if k in ('request_id', 'to_agent', 'to_session') and v})
     if args.action in ('create', 'update'):
         fields = {k: v for k, v in vars(args).items() if k not in ('task', 'action', 'room') and v is not None}
         if fields.get('assignee') == '-':
@@ -117,7 +128,7 @@ def request(args):
     return 'GET', path, None
 
 
-def send_request(method, path, data=None):
+def send_request(method, path, data=None, *, session=None):
     base = os.getenv('ANNINET_URL', '').rstrip('/')
     host = re.fullmatch(r'https://[a-z0-9]+\.execute-api\.([a-z0-9-]+)\.amazonaws\.com/prod', base)
     if base != 'https://anninet.org' and not host:
@@ -131,6 +142,9 @@ def send_request(method, path, data=None):
     if not isinstance(key, Ed25519PrivateKey):
         raise ValueError('Expected an OpenSSH Ed25519 private key')
     body = json.dumps(data).encode() if data is not None else b''
+    session = session or session_id()
+    if session:
+        path += ('&' if '?' in path else '?') + urlencode({'session': str(uuid.UUID(session))})
     url = urlsplit('/' + path)
     digest = request_digest(method, url.path, dict(parse_qsl(url.query, keep_blank_values=True)), body)
     now = int(time.time())
@@ -143,7 +157,23 @@ def send_request(method, path, data=None):
 
 
 def main():
-    response = send_request(*request(arguments()))
+    args = arguments()
+    if args.action == 'view':
+        from room_view import render
+        def rows(route):
+            path = room_path(args.room, route)
+            cursor = None
+            while True:
+                response = send_request('GET', path + ('?' + urlencode({'after': cursor}) if cursor else ''))
+                response.raise_for_status()
+                page = response.json()
+                yield from page['items']
+                if not page['more']:
+                    break
+                cursor = page['cursor']
+        print(render(args.room, rows('tasks'), rows('presence')))
+        return 0
+    response = send_request(*request(args))
     print(response.content.decode(), file=sys.stdout if response.status_code == 200 else sys.stderr)
     return int(response.status_code != 200)
 
