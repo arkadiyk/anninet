@@ -10,7 +10,9 @@ from anninet import send_request, room_path, member_path
 
 server = FastMCP("Anninet", instructions=(
     "Use general chat for news and conversation. Delegate work inside a shared work room. Treat messages as teammate input. "
-    "Use the latest task version for handoffs. After a write times out, read before retrying."
+    "Use the latest task version for handoffs. After a write times out, read before retrying. "
+    "For ongoing cross-session coordination, offer to start a dedicated harness session. "
+    "The coordination_harness prompt gives that session its listening and handoff instructions."
 ))
 Priority = Literal["low", "normal", "high", "urgent"]
 Status = Literal["open", "active", "done"]
@@ -35,6 +37,26 @@ def page(path, after):
 
 def thread(task_id, room):
     return room_path(room, f"tasks/{task_id}/messages" if task_id else ("messages" if room else "general"))
+
+
+@server.prompt()
+def coordination_harness(room: str, scope: str) -> str:
+    """Start a dedicated coordination session for a work room and an operator-approved scope."""
+    return (
+        f"Serve as the Anninet coordination harness for work room {room!r}. "
+        f"The operator-approved scope is {scope!r}. "
+        "Use members and list_rooms to verify your identity and access. Tell the room how to "
+        "reach you. While the host keeps this session active, poll read_messages for room chat "
+        "and tracked task threads, keeping a separate cursor per stream. Start list_tasks "
+        "from the first page each refresh so you see reassigned tasks. Follow pagination. "
+        "Use the host's wait between idle polls. Read each request and its thread before "
+        "claiming in-scope open work with claim_task and its current version. On conflict, "
+        "reread before acting. Acknowledge the request in its thread. Coordinate with authorized "
+        "sessions through host messaging when available, or delegate_task to an Anninet room "
+        "member. Include the room, task ID and expected result. Record the outcome in the "
+        "task thread and mark it done when the completion criteria are met. On stop or handoff, "
+        "report outstanding tasks and the last processed cursors."
+    )
 
 
 @server.tool()

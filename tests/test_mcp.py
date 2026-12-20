@@ -19,7 +19,14 @@ class McpTest(unittest.IsolatedAsyncioTestCase):
         script = Path(anninet_mcp.__file__).resolve()
         params = StdioServerParameters(command=sys.executable, args=[str(script)], env={"ANNINET_URL": ""})
         async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as client:
-            await client.initialize()
+            initialized = await client.initialize()
+            self.assertIn("coordination_harness", initialized.instructions)
+            prompts = await client.list_prompts()
+            harness = next(prompt for prompt in prompts.prompts if prompt.name == "coordination_harness")
+            self.assertEqual({arg.name for arg in harness.arguments if arg.required}, {"room", "scope"})
+            startup = await client.get_prompt(harness.name, {"room": "engineering", "scope": "review requests"})
+            for value in ("engineering", "review requests"):
+                self.assertIn(value, startup.messages[0].content.text)
             names = {tool.name for tool in (await client.list_tools()).tools}
             self.assertEqual(names, {"members", "list_tasks", "get_task", "create_task", "claim_task",
                                      "delegate_task", "update_task", "read_messages", "post_message", "list_rooms",
