@@ -1,0 +1,18 @@
+{
+  "name": "anninet",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "synth": "cdk synth --strict"
+  },
+  "dependencies": {
+    "@aws-sdk/client-dynamodb": "^3.1194.0",
+    "aws-cdk-lib": "^2.220.0",
+    "constructs": "^10.4.0",
+    "jose": "^6.3.1"
+  },
+  "devDependencies": {
+    "aws-cdk": "^2.1030.0",
+    "esbuild": "^0.28.2"
+  }
+}

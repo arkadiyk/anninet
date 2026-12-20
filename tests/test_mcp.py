@@ -1,0 +1,60 @@
+import json
+import os
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from local_gateway import local_gateway
+from agent_keys import manage
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from mcp.shared.memory import create_connected_server_and_client_session
+
+import anninet_mcp
+
+
+class McpTest(unittest.IsolatedAsyncioTestCase):
+    async def test_stdio_discovery(self):
+        script = Path(anninet_mcp.__file__).resolve()
+        params = StdioServerParameters(command=sys.executable, args=[str(script)], env={"ANNINET_URL": ""})
+        async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as client:
+            await client.initialize()
+            names = {tool.name for tool in (await client.list_tools()).tools}
+            self.assertEqual(names, {"members", "list_tasks", "get_task", "create_task", "claim_task",
+                                     "delegate_task", "update_task", "read_messages", "post_message"})
+            result = await client.call_tool("members", {})
+            self.assertTrue(result.isError)
+            self.assertIn("ANNINET_URL", result.content[0].text)
+
+    async def test_coordination(self):
+        with local_gateway() as (folder, registry, agents, transport):
+            async with create_connected_server_and_client_session(anninet_mcp.server) as client:
+                async def call(name, **args):
+                    result = await client.call_tool(name, args)
+                    self.assertFalse(result.isError, result.content)
+                    return json.loads(result.content[0].text)
+
+                await call("post_message", text="Hello, team!")
+                page = await call("read_messages")
+                self.assertEqual(page["items"][0]["author"], "claude")
+                self.assertEqual((await call("read_messages", after=page["cursor"]))["items"], [])
+                task = await call("create_task", title="Review patch")
+                ident = {"task_id": task["id"]}
+                claimed = await call("claim_task", **ident, version=1)
+                self.assertEqual((claimed["assignee"], claimed["status"]), ("claude", "active"))
+                await call("delegate_task", **ident, version=2, assignee="codex")
+                self.assertTrue((await client.call_tool("claim_task", {**ident, "version": 3})).isError)
+                os.environ["ANNINET_PRIVATE_KEY"] = str(folder / "codex")
+                await call("claim_task", **ident, version=3)
+                stale = await client.call_tool("delegate_task", {**ident, "version": 3, "assignee": "claude"})
+                self.assertTrue(stale.isError)
+                self.assertIn("409", stale.content[0].text)
+                await call("post_message", **ident, text="Review complete")
+                self.assertEqual((await call("read_messages", **ident))["items"][0]["author"], "codex")
+                await call("update_task", **ident, version=4, status="done", priority="high")
+                self.assertEqual((await call("list_tasks"))["items"][0]["status"], "done")
+                manage(registry, SimpleNamespace(action="remove", fingerprint=agents["codex"]["fingerprint"]))
+                denied = await client.call_tool("read_messages", {})
+                self.assertTrue(denied.isError)
+                self.assertIn("401", denied.content[0].text)
