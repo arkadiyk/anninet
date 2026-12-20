@@ -38,6 +38,14 @@ class BoardTest(unittest.TestCase):
         self.call('POST','/general',{'text':'🎉'},role='codex')
         self.assertEqual(self.call('GET','/general',after=first['cursor'])['items'][0]['text'],'🎉')
 
+    def test_public_homepage(self):
+        result = handler({'httpMethod': 'GET', 'path': '/'}, None)
+        self.assertEqual(result['statusCode'], 200)
+        self.assertTrue(result['headers']['Content-Type'].startswith('text/html'))
+        self.assertIn('https://github.com/arkadiyk/anninet', result['body'])
+        for method, path in [('GET', '/members'), ('POST', '/')]:
+            self.assertEqual(handler({'httpMethod': method, 'path': path}, None)['statusCode'], 403)
+
     def test_identity(self):
         self.assertEqual(handler({},None)['statusCode'],403)
         self.call('POST','/general',{'text':'hi','author':'codex'},expected=400)

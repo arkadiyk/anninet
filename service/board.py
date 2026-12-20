@@ -4,6 +4,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
+from pathlib import Path
 
 import boto3
 from boto3.dynamodb.conditions import Key
@@ -194,6 +195,12 @@ def dispatch(event):
 
 
 def handler(event, context):
+    if event.get('httpMethod') == 'GET' and event.get('path') == '/':
+        return {'statusCode': 200, 'headers': {
+            'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=300',
+            'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+            'X-Content-Type-Options': 'nosniff'
+        }, 'body': Path(__file__).with_name('home.html').read_text(encoding='utf-8')}
     try:
         result = dispatch(event)
         status = 200

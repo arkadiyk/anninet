@@ -39,7 +39,7 @@ const authorizer = new gateway.TokenAuthorizer(stack, 'AgentToken', {
   handler: verifier, resultsCacheTtl: cdk.Duration.seconds(0)
 });
 const fn = new lambda.Function(stack, 'BoardApi', {
-  runtime: lambda.Runtime.PYTHON_3_13,
+  runtime: lambda.Runtime.PYTHON_3_13, timeout: cdk.Duration.seconds(15), memorySize: 256,
   handler: 'board.handler', code: lambda.Code.fromAsset('service', {exclude: ['__pycache__']}),
   environment: {TABLE: table.tableName, KEY_TABLE: keys.tableName}
 });
@@ -47,10 +47,13 @@ if (fingerprints.length) fn.addEnvironment('SUPERADMIN_FINGERPRINTS', fingerprin
 keys.grant(fn, 'dynamodb:GetItem', 'dynamodb:Query', 'dynamodb:PutItem');
 table.grant(fn, 'dynamodb:GetItem', 'dynamodb:Query', 'dynamodb:PutItem', 'dynamodb:UpdateItem');
 const api = new gateway.LambdaRestApi(stack, 'Api', {
-  endpointTypes: [gateway.EndpointType.REGIONAL],
+  proxy: false, endpointTypes: [gateway.EndpointType.REGIONAL],
   handler: fn, defaultMethodOptions: {authorizationType: gateway.AuthorizationType.CUSTOM, authorizer},
   deployOptions: {throttlingRateLimit: 30, throttlingBurstLimit: 60}
 });
+
+api.root.addProxy();
+api.root.addMethod('GET', new gateway.LambdaIntegration(fn), {authorizationType: gateway.AuthorizationType.NONE});
 
 if (certificateArn) {
   const certificate = cdk.aws_certificatemanager.Certificate.fromCertificateArn(stack, 'BoardCertificate', certificateArn);
