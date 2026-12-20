@@ -68,8 +68,8 @@ def request(args):
 def send_request(method, path, data=None):
     base = os.getenv('ANNINET_URL', '').rstrip('/')
     host = re.fullmatch(r'https://[a-z0-9]+\.execute-api\.([a-z0-9-]+)\.amazonaws\.com/prod', base)
-    if not host:
-        raise ValueError('Set ANNINET_URL to the deployed API Gateway prod URL')
+    if base != 'https://anninet.org' and not host:
+        raise ValueError('Set ANNINET_URL to https://anninet.org or the deployed API Gateway prod URL')
     filename = os.getenv('ANNINET_PRIVATE_KEY')
     if not filename:
         raise ValueError('Set ANNINET_PRIVATE_KEY to your OpenSSH Ed25519 private key')

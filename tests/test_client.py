@@ -1,3 +1,4 @@
+import os
 import subprocess
 import unittest
 from types import SimpleNamespace
@@ -9,6 +10,16 @@ from local_gateway import local_gateway
 
 
 class ClientKeyTest(unittest.TestCase):
+    def test_custom_domain_requires_configured_audience(self):
+        with local_gateway() as (_, _, _, transport):
+            os.environ['ANNINET_URL'] = 'https://anninet.org'
+            self.assertEqual(send_request('GET', 'members').status_code, 401)
+            os.environ['CUSTOM_AUDIENCE'] = 'https://anninet.org'
+            self.assertEqual(send_request('GET', 'members').json()['you'], 'claude')
+            self.assertEqual(transport.call_args.args[1], 'https://anninet.org/members')
+            os.environ['ANNINET_URL'] = 'https://example.execute-api.us-east-1.amazonaws.com/prod'
+            self.assertEqual(send_request('GET', 'members').status_code, 200)
+
     def test_registration_and_request_binding(self):
         with local_gateway() as (folder, registry, agents, transport):
             reported = subprocess.check_output(['ssh-keygen', '-lf', folder/'claude.pub'], text=True).split()[1]

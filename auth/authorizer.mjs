@@ -21,7 +21,8 @@ export async function authorize(event, findKey) {
   if (!row) throw Error('Unauthorized');
   const [, , , region, , resource] = event.methodArn.split(':');
   const [api, stage] = resource.split('/');
-  const audience = `https://${api}.execute-api.${region}.amazonaws.com/${stage}`;
+  const audience = [`https://${api}.execute-api.${region}.amazonaws.com/${stage}`];
+  if (process.env.CUSTOM_AUDIENCE) audience.push(process.env.CUSTOM_AUDIENCE);
   const key = await importJWK({kty: 'OKP', crv: 'Ed25519', x: row.x}, 'EdDSA');
   let payload;
   try {

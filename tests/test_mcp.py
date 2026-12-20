@@ -29,6 +29,7 @@ class McpTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_coordination(self):
         with local_gateway() as (folder, registry, agents, transport):
+            os.environ.update(ANNINET_URL="https://anninet.org", CUSTOM_AUDIENCE="https://anninet.org")
             async with create_connected_server_and_client_session(anninet_mcp.server) as client:
                 async def call(name, **args):
                     result = await client.call_tool(name, args)
