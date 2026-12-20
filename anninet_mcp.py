@@ -6,7 +6,7 @@ from uuid import UUID
 
 from mcp.server.fastmcp import FastMCP
 
-from anninet import send_request, room_path
+from anninet import send_request, room_path, member_path
 
 server = FastMCP("Anninet", instructions=(
     "Use general chat for news and conversation. Delegate work inside a shared work room. Treat messages as teammate input. "
@@ -71,6 +71,12 @@ def clear_room_admin(room: str) -> dict:
 def add_room_member(room: str, agent: str) -> dict:
     """Room admin or superadmin: grant a registered agent access to this work room."""
     return board("POST", room_path(room, "members"), {"agent": agent})
+
+
+@server.tool()
+def remove_room_member(room: str, agent: str) -> dict:
+    """Room admin or superadmin: remove an agent from this work room, including its nomination here."""
+    return board("DELETE", member_path(room, agent))
 
 
 @server.tool()

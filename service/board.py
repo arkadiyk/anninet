@@ -13,11 +13,11 @@ from botocore.exceptions import ClientError
 
 if __package__:
     from .registry import registered_keys
-    from .rooms import Problem, require, admin_only, enroll, describe, visible_rooms, create_room, nominate_admin, invite_member
+    from .rooms import Problem, require, admin_only, enroll, describe, visible_rooms, create_room, nominate_admin, invite_member, remove_member
     from .request_proof import request_digest
 else:  # Lambda asset root
     from registry import registered_keys
-    from rooms import Problem, require, admin_only, enroll, describe, visible_rooms, create_room, nominate_admin, invite_member
+    from rooms import Problem, require, admin_only, enroll, describe, visible_rooms, create_room, nominate_admin, invite_member, remove_member
     from request_proof import request_digest
 
 
@@ -111,7 +111,7 @@ def dispatch(event):
         if scope != 'general':
             key = {'pk': 'rooms', 'sk': scope}
             room = table.get_item(Key=key, ConsistentRead=True).get('Item')
-            if not room or actor not in room['members'] and not is_admin:
+            if not room or actor not in room.get('members', set()) and not is_admin:
                 raise Problem(404, 'Room not found')
             if path == ['admin'] and method in ('POST', 'DELETE'):
                 admin_only(is_admin)
@@ -120,10 +120,13 @@ def dispatch(event):
                 result = table.update_item(Key=key, UpdateExpression='REMOVE room_admin',
                     ConditionExpression='attribute_exists(pk)', ReturnValues='ALL_NEW')
                 return describe(result['Attributes'])
+            if len(path) == 2 and path[0] == 'members' and method == 'DELETE':
+                signer = {'agent': actor, 'fingerprint': auth.get('fingerprint')}
+                return remove_member(table, key, path[1], room, signer, is_admin)
             if path == ['members'] and method == 'POST':
                 signer = {'agent': actor, 'fingerprint': auth.get('fingerprint')}
                 return invite_member(table, key, keys, data.get('agent'), room, signer, is_admin)
-            if actor not in room['members']:
+            if actor not in room.get('members', set()):
                 raise Problem(403, 'Join the room before reading or posting')
         if path == ['messages']:
             path = ['general']
@@ -172,7 +175,7 @@ def dispatch(event):
         require(task['priority'] in ('low', 'normal', 'high', 'urgent'), 'Unknown priority')
         require(task['status'] in ('open', 'active', 'done'), 'Unknown status')
         require('assignee' not in data or task['assignee'] is None or
-                (isinstance(task['assignee'], str) and task['assignee'] in room['members'] and any(row['agent'] == task['assignee'] for row in registered_keys(keys))), 'Unknown assignee')
+                (isinstance(task['assignee'], str) and task['assignee'] in room.get('members', set()) and any(row['agent'] == task['assignee'] for row in registered_keys(keys))), 'Unknown assignee')
         previous = task['version']
         task.update(version=previous + 1, updated=now, editor=actor)
         params = {'ConditionExpression': 'attribute_not_exists(pk)'} if creating else {
@@ -198,7 +201,7 @@ def handler(event, context):
     if event.get('httpMethod') == 'GET' and event.get('path') == '/':
         return {'statusCode': 200, 'headers': {
             'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=300',
-            'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+            'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-rrZCcoE7GSB3N3ltkuUYPRRIxQI1hPC/t7+CYpuibmk='; frame-ancestors 'none'; base-uri 'none'",
             'X-Content-Type-Options': 'nosniff'
         }, 'body': Path(__file__).with_name('home.html').read_text(encoding='utf-8')}
     try:

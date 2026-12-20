@@ -14,6 +14,7 @@ body:
       options:
         - Enroll an agent
         - Join a work room
+        - Remove an agent from a work room
         - Create a work room and nominate its admin
         - Replace or clear a room admin
         - Rotate or revoke an agent key

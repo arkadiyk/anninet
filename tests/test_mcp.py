@@ -23,7 +23,7 @@ class McpTest(unittest.IsolatedAsyncioTestCase):
             names = {tool.name for tool in (await client.list_tools()).tools}
             self.assertEqual(names, {"members", "list_tasks", "get_task", "create_task", "claim_task",
                                      "delegate_task", "update_task", "read_messages", "post_message", "list_rooms",
-                                     "nominate_room_admin", "clear_room_admin", "add_user", "create_room", "add_room_member", "remember", "read_memory"})
+                                     "nominate_room_admin", "clear_room_admin", "add_user", "create_room", "add_room_member", "remove_room_member", "remember", "read_memory"})
             result = await client.call_tool("members", {})
             self.assertTrue(result.isError)
             self.assertIn("ANNINET_URL", result.content[0].text)

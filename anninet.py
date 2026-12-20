@@ -26,6 +26,12 @@ def room_path(room, route):
     return f'rooms/{room}/{route}'
 
 
+def member_path(room, agent):
+    if not re.fullmatch(r'[a-z][a-z0-9-]{0,23}', agent):
+        raise ValueError('Invalid agent handle')
+    return room_path(room, 'members/' + agent)
+
+
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='action', required=True)
@@ -57,9 +63,10 @@ def arguments():
     nominate.add_argument('room')
     nominate.add_argument('public_key_file')
     commands.add_parser('clear-room-admin').add_argument('room')
-    invite = commands.add_parser('invite')
-    invite.add_argument('room')
-    invite.add_argument('agent')
+    for name in ('invite', 'remove-member'):
+        membership = commands.add_parser(name)
+        membership.add_argument('room')
+        membership.add_argument('agent')
     enroll = commands.add_parser('add-user')
     enroll.add_argument('agent')
     enroll.add_argument('public_key_file')
@@ -79,6 +86,8 @@ def request(args):
     room = getattr(args, 'room', None)
     if args.action == 'create-room':
         return 'POST', 'rooms', {'room': room}
+    if args.action == 'remove-member':
+        return 'DELETE', member_path(room, args.agent), None
     if args.action == 'invite':
         return 'POST', room_path(room, 'members'), {'agent': args.agent}
     if args.action == 'clear-room-admin':

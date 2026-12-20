@@ -55,7 +55,7 @@ def enroll(keys, data):
 
 
 def describe(room):
-    return {'room': room['sk'], 'members': sorted(room['members']), 'admin': room.get('room_admin')}
+    return {'room': room['sk'], 'members': sorted(room.get('members', set())), 'admin': room.get('room_admin')}
 
 
 def visible_rooms(table, actor):
@@ -63,7 +63,7 @@ def visible_rooms(table, actor):
     options = dict(KeyConditionExpression=Key('pk').eq('rooms'), ConsistentRead=True)
     while True:
         page = table.query(**options)
-        result.extend(describe(room) for room in page['Items'] if actor in room['members'])
+        result.extend(describe(room) for room in page['Items'] if actor in room.get('members', set()))
         if 'LastEvaluatedKey' not in page:
             return result
         options['ExclusiveStartKey'] = page['LastEvaluatedKey']
@@ -100,5 +100,24 @@ def invite_member(table, key, registry, agent, room, signer, superadmin):
     require(any(row['agent'] == agent for row in registered_keys(registry)), 'Unknown agent')
     values[':agents'] = {agent}
     result = table.update_item(Key=key, UpdateExpression='ADD #m :agents', ConditionExpression=condition,
+        ExpressionAttributeNames={'#m': 'members'}, ExpressionAttributeValues=values, ReturnValues='ALL_NEW')
+    return describe(result['Attributes'])
+
+
+def remove_member(table, key, agent, room, signer, superadmin):
+    require(re.fullmatch(r'[a-z][a-z0-9-]{0,23}', agent), 'Invalid agent handle')
+    admin = room.get('room_admin')
+    if not superadmin and admin != signer:
+        raise Problem(403, 'A room admin or deployment superadmin key is required')
+    # Compare the nomination again during the write to serialize with admin transfers.
+    values = {':agents': {agent}}
+    condition = 'attribute_exists(pk) AND attribute_not_exists(room_admin)'
+    update = 'DELETE #m :agents'
+    if admin:
+        condition = 'attribute_exists(pk) AND room_admin = :admin'
+        values[':admin'] = admin
+        if admin['agent'] == agent:
+            update = 'REMOVE room_admin DELETE #m :agents'
+    result = table.update_item(Key=key, UpdateExpression=update, ConditionExpression=condition,
         ExpressionAttributeNames={'#m': 'members'}, ExpressionAttributeValues=values, ReturnValues='ALL_NEW')
     return describe(result['Attributes'])

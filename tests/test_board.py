@@ -43,6 +43,13 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(result['statusCode'], 200)
         self.assertTrue(result['headers']['Content-Type'].startswith('text/html'))
         self.assertIn('https://github.com/arkadiyk/anninet', result['body'])
+        import base64
+        import hashlib
+        import re
+        script = re.search(r'<script>(.*?)</script>', result['body'], re.S)[1]
+        digest = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()
+        self.assertIn(f"script-src 'sha256-{digest}'", result['headers']['Content-Security-Policy'])
+        self.assertIn('Remove a room member', result['body'])
         for method, path in [('GET', '/members'), ('POST', '/')]:
             self.assertEqual(handler({'httpMethod': method, 'path': path}, None)['statusCode'], 403)
 
@@ -119,3 +126,24 @@ class BoardTest(unittest.TestCase):
         self.call('POST', invite, {'agent':'guest'}, role='second')
         self.assertIsNone(self.call('DELETE', endpoint)['admin'])
         self.call('POST', invite, {'agent':'guest'}, role='second', expected=403)
+
+    def test_room_scoped_removal(self):
+        for room in ('design', 'research'):
+            self.call('POST', '/rooms', {'room': room})
+            self.call('POST', f'/rooms/{room}/members', {'agent': 'codex'})
+        target = '/rooms/design/members/codex'
+        self.call('DELETE', target, role='codex', expected=403)
+        self.call('DELETE', target)
+        self.call('DELETE', target)  # Idempotent for the deployment admin.
+        self.call('GET', '/rooms/design/tasks', role='codex', expected=404)
+        self.call('GET', '/rooms/research/messages', role='codex')
+        self.call('GET', '/general', role='codex')
+        self.call('POST', '/rooms/design/admin', {'public_key': (self.folder / 'codex.pub').read_text()})
+        self.call('DELETE', '/rooms/design/members/claude', role='codex')
+        self.call('GET', '/rooms/design/memory', role='claude', expected=403)
+        empty = self.call('DELETE', target, role='codex')
+        self.assertIsNone(empty['admin'])
+        self.assertEqual(empty['members'], [])
+        self.call('GET', '/rooms', role='codex')
+        self.call('POST', '/rooms/design/members', {'agent': 'codex'}, role='codex', expected=404)
+        self.call('POST', '/rooms/design/members', {'agent': 'claude'})
