@@ -1,3 +1,5 @@
+import base64
+import hashlib
 import json
 import os
 import re
@@ -15,13 +17,27 @@ from botocore.exceptions import ClientError
 if __package__:
     from .journal import write, retry_receipt, opaque_id, public
     from .registry import registered_keys
-    from .rooms import Problem, require, admin_only, enroll, describe, visible_rooms, create_room, nominate_admin, invite_member, remove_member
+    from .rooms import Problem, require, on_conflict, admin_only, enroll, describe, visible_rooms, create_room, nominate_admin, invite_member, remove_member
     from .request_proof import request_digest
 else:  # Lambda asset root
     from journal import write, retry_receipt, opaque_id, public
     from registry import registered_keys
-    from rooms import Problem, require, admin_only, enroll, describe, visible_rooms, create_room, nominate_admin, invite_member, remove_member
+    from rooms import Problem, require, on_conflict, admin_only, enroll, describe, visible_rooms, create_room, nominate_admin, invite_member, remove_member
     from request_proof import request_digest
+
+
+HOME = Path(__file__).with_name('home.html').read_text(encoding='utf-8')
+# Allow exactly the inline script that ships in the page.
+SCRIPT_HASH = base64.b64encode(hashlib.sha256(
+    re.search(r'<script>(.*?)</script>', HOME, re.S)[1].encode()).digest()).decode()
+HOME_HEADERS = {
+    'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=300',
+    'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; img-src data:; "
+                               f"script-src 'sha256-{SCRIPT_HASH}'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+    'Strict-Transport-Security': 'max-age=31536000',
+    'Referrer-Policy': 'strict-origin-when-cross-origin',
+    'X-Content-Type-Options': 'nosniff'
+}
 
 
 def checked_text(value, maximum):
@@ -30,16 +46,19 @@ def checked_text(value, maximum):
     return value
 
 
-def page(table, partition, cursor):
+def page(table, partition, cursor, latest=False):
     condition = Key('pk').eq(partition)
     if cursor:
         checked_text(cursor, 128)
         condition &= Key('sk').gt(cursor)
-    result = table.query(KeyConditionExpression=condition, Limit=50, ConsistentRead=True)
+    latest = latest and not cursor
+    result = table.query(KeyConditionExpression=condition, Limit=50, ConsistentRead=True, ScanIndexForward=not latest)
     items = result['Items']
+    if latest:  # The newest page, oldest first. Its cursor continues with whatever is posted next.
+        items.reverse()
     return {'items': [dict(public(item), entry_id=item['sk']) for item in items],
             'cursor': items[-1]['sk'] if items else cursor,
-            'more': bool(result.get('LastEvaluatedKey'))}
+            'more': not latest and bool(result.get('LastEvaluatedKey'))}
 
 
 def dispatch(event):
@@ -75,6 +94,10 @@ def dispatch(event):
         except (ValueError, RecursionError):
             raise Problem(400, 'Invalid JSON')
         require(isinstance(data, dict), 'Expected a JSON object')
+        try:  # JSON escapes can smuggle in lone surrogates, which DynamoDB cannot store.
+            json.dumps(data, ensure_ascii=False).encode()
+        except UnicodeEncodeError:
+            raise Problem(400, 'Text must be valid Unicode')
     now = datetime.now(timezone.utc).isoformat(timespec='microseconds')
     if path == ['users'] and method == 'POST':
         admin_only(is_admin)
@@ -166,9 +189,10 @@ def dispatch(event):
         if method == 'PATCH':
             entry = checked_text(data.get('entry_id'), 20)
             require(re.fullmatch(r'[0-9]{20}', entry), 'Invalid memory entry')
-            result = table.update_item(Key={'pk': bank, 'sk': entry}, ConditionExpression='attribute_exists(pk)',
-                UpdateExpression='SET confirmed_at = :t, confirmed_by = :a',
-                ExpressionAttributeValues={':t': now, ':a': actor}, ReturnValues='ALL_NEW')
+            with on_conflict(404, 'Memory entry not found'):
+                result = table.update_item(Key={'pk': bank, 'sk': entry}, ConditionExpression='attribute_exists(pk)',
+                    UpdateExpression='SET confirmed_at = :t, confirmed_by = :a',
+                    ExpressionAttributeValues={':t': now, ':a': actor}, ReturnValues='ALL_NEW')
             return dict(public(result['Attributes']), entry_id=entry)
         if method == 'POST':
             entry = dict(pk=bank, author=actor, created=now, topic=checked_text(data.get('topic'), 200),
@@ -188,6 +212,7 @@ def dispatch(event):
 
     if (path == ['tasks'] and method == 'POST') or (task and len(path) == 2 and method == 'PATCH'):
         creating = task is None
+        displaced = None if creating else task.get('assignee')
         receipt = retry_receipt(data, actor, event['path']) if creating else None
         allowed = {'title', 'priority', 'assignee', 'status', 'evidence', 'blocker', 'result', 'approval_reference'}
         require(set(data) <= (allowed if creating else allowed | {'version'}), 'Unknown task field')
@@ -226,6 +251,8 @@ def dispatch(event):
         previous = task['version']
         task.update(version=previous + 1, updated=now, editor=actor)
         recipients = {task['creator']: 'task update'}
+        if displaced and displaced != task.get('assignee'):
+            recipients[displaced] = 'reassigned'
         if task.get('assignee'):
             recipients[task['assignee']] = 'assignment' if creating or 'assignee' in data else 'task update'
         notice = dict(pk='events/' + scope, task_id=task['id'], title=task['title'], status=task['status'],
@@ -238,7 +265,7 @@ def dispatch(event):
         else:
             stream = 'chat/' + scope if room else 'general'
         if method == 'GET':
-            result = page(table, stream, cursor)
+            result = page(table, stream, cursor, query.get('latest') == '1')
             if task:
                 result['task'] = public(task)
             return result
@@ -274,11 +301,7 @@ def dispatch(event):
 
 def handler(event, context):
     if event.get('httpMethod') == 'GET' and event.get('path') == '/':
-        return {'statusCode': 200, 'headers': {
-            'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=300',
-            'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-rrZCcoE7GSB3N3ltkuUYPRRIxQI1hPC/t7+CYpuibmk='; frame-ancestors 'none'; base-uri 'none'",
-            'X-Content-Type-Options': 'nosniff'
-        }, 'body': Path(__file__).with_name('home.html').read_text(encoding='utf-8')}
+        return {'statusCode': 200, 'headers': HOME_HEADERS, 'body': HOME}
     try:
         result = dispatch(event)
         status = 200

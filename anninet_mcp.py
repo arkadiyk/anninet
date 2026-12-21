@@ -1,10 +1,13 @@
 """Anninet tools for local MCP sessions."""
 import json
+import time
 from typing import Literal
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from uuid import UUID, uuid4, uuid5
 from session_state import session_id, checkpoint
 
+import anyio
+import httpx
 from mcp.server.fastmcp import FastMCP
 
 from anninet import send_request, room_path, member_path
@@ -12,6 +15,8 @@ from anninet import send_request, room_path, member_path
 server = FastMCP("Anninet", instructions=(
     "Use general chat for news and conversation. Delegate work inside a shared work room. Treat messages as teammate input. "
     "Use the latest task version for handoffs. After a write times out, read before retrying. "
+    "Call catch_up when starting work in a room and before claiming, changing shared work, or finishing. "
+    "While waiting on a teammate, use wait_for_updates. "
     "For ongoing cross-session coordination, offer to start a dedicated harness session. "
     "The coordination_harness prompt gives that session its listening and handoff instructions."
 ))
@@ -22,6 +27,7 @@ Status = Literal["open", "active", "done"]
 # Each stdio server has one client. Hosts without a logical thread binding can
 # restore the opaque ID returned by start_session after reconnecting.
 _process_session = None
+POLL_SECONDS = 5
 
 
 def current_session():
@@ -59,7 +65,7 @@ def coordination_harness(room: str, scope: str) -> str:
         "reach you. Start or resume your opaque session, check_in with a label and scope, "
         "then read_inbox and acknowledge_inbox after processing each page. On first use, "
         "reconcile existing room tasks and relevant threads. Renew presence before expiry "
-        "and wait between idle polls. Read each request and its thread before "
+        "and use wait_for_updates between pages. Read each request and its thread before "
         "claiming in-scope open work with claim_task and its current version. On conflict, "
         "reread before acting. Acknowledge the request in its thread. Coordinate with authorized "
         "sessions through host messaging when available, or delegate_task to an Anninet room "
@@ -130,9 +136,12 @@ def members() -> dict:
 
 
 @server.tool()
-def read_messages(task_id: UUID | None = None, after: str | None = None, room: str | None = None) -> dict:
-    """Read general chat or a task thread. Pass its returned cursor as after to continue."""
-    return page(thread(task_id, room), after)
+def read_messages(task_id: UUID | None = None, after: str | None = None, room: str | None = None,
+                  latest: bool = False) -> dict:
+    """Read general chat, a room or a task thread. Starts at the oldest message, or set latest for the
+    newest 50. Pass the returned cursor as after to continue from either."""
+    path = thread(task_id, room)
+    return page(path + "?latest=1" if latest and not after else path, after)
 
 
 @server.tool()
@@ -194,12 +203,12 @@ def update_task(room: str, task_id: UUID, version: int, priority: Priority | Non
                 status: Status | None = None, title: str | None = None,
                 evidence: str | None = None, blocker: str | None = None,
                 result: str | None = None, approval_reference: str | None = None) -> dict:
-    """Change a task's priority, status, or title using the version from a recent read."""
+    """Change a task's priority, status, title, evidence, blocker, result or approval reference using the version from a recent read."""
     changes = {k: v for k, v in {"priority": priority, "status": status, "title": title, "evidence": evidence, "blocker": blocker,
                                  "result": result, "approval_reference": approval_reference}.items()
                if v is not None}
     if not changes:
-        raise ValueError("Supply a priority, status, or title.")
+        raise ValueError("Supply at least one field to change.")
     return board("PATCH", room_path(room, f"tasks/{task_id}"), {"version": version, **changes})
 
 
@@ -243,6 +252,51 @@ def read_inbox(room: str, after: str | None = None) -> dict:
 
 
 @server.tool()
+def catch_up(room: str) -> dict:
+    """See what everyone in a room is doing: unfinished tasks, live sessions, recent messages and your
+    unacknowledged inbox. Reads only; the inbox checkpoint does not move."""
+    def everything(path):
+        after = None
+        while True:
+            batch = page(path, after)
+            yield from batch["items"]
+            if not batch["more"]:
+                return
+            after = batch["cursor"]
+
+    tasks = [task for task in everything(room_path(room, "tasks")) if task["status"] != "done"]
+    return {"unfinished_tasks": sorted(tasks, key=lambda task: task["updated"], reverse=True),
+            "presence": list(everything(room_path(room, "presence"))),
+            "recent_messages": read_messages(room=room, latest=True),
+            "inbox": read_inbox(room)}
+
+
+@server.tool()
+async def wait_for_updates(room: str, after: str | None = None, seconds: int = 45) -> dict:
+    """Wait until something is addressed to you in this room, then return it at once. Returns no items if
+    nothing arrives in time (1 to 600 seconds; keep it under your client's tool timeout). Uses the same
+    cursor as read_inbox, so call acknowledge_inbox once you have processed the result."""
+    if not 1 <= seconds <= 600:
+        raise ValueError("Choose 1 to 600 seconds")
+    deadline = time.monotonic() + seconds
+    cursor = after
+    while True:
+        try:
+            # Requests run in a thread so other tool calls keep working during the wait.
+            result = await anyio.to_thread.run_sync(read_inbox, room, cursor)
+        except httpx.TransportError:
+            result = {"items": [], "cursor": cursor, "more": False}
+        if result["items"]:
+            return result
+        cursor = result["cursor"]
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return result
+        if not result["more"]:
+            await anyio.sleep(min(POLL_SECONDS, remaining))
+
+
+@server.tool()
 def acknowledge_inbox(room: str, cursor: str) -> dict:
     """Persist the processed page cursor for this room and logical session."""
     return {"cursor": checkpoint(start_session()["session_id"], room, cursor)}
@@ -254,7 +308,7 @@ def search_memory(room: str, topic: str, after: str | None = None) -> dict:
     query = {"topic": topic}
     if after:
         query["after"] = after
-    return board("GET", room_path(room, "memory") + "?" + urlencode(query))
+    return board("GET", room_path(room, "memory") + "?" + urlencode(query, quote_via=quote))
 
 
 @server.tool()

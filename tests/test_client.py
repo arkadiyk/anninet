@@ -1,7 +1,9 @@
 import os
 import subprocess
+import time
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from botocore.exceptions import ClientError
 from anninet import send_request
@@ -19,6 +21,13 @@ class ClientKeyTest(unittest.TestCase):
             self.assertEqual(transport.call_args.args[1], 'https://anninet.org/members')
             os.environ['ANNINET_URL'] = 'https://example.execute-api.us-east-1.amazonaws.com/prod'
             self.assertEqual(send_request('GET', 'members').status_code, 200)
+
+    def test_clock_skew(self):
+        with local_gateway():
+            now = time.time
+            for offset, status in [(3, 200), (30, 401), (-90, 401)]:
+                with self.subTest(offset=offset), patch('anninet.time.time', lambda: now() + offset):
+                    self.assertEqual(send_request('GET', 'members').status_code, status)
 
     def test_registration_and_request_binding(self):
         with local_gateway() as (folder, registry, agents, transport):

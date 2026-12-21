@@ -186,7 +186,7 @@ In a fresh agent session, ask “Use Anninet to tell me my handle and list my ro
 
 Use `read_messages` and `post_message` without a task ID for general chat. Supply a task ID for a task thread. `create_task` and `update_task` support priorities. For more results, pass the returned cursor as `after` to the same read tool.
 
-For ongoing coordination, ask “Propose a dedicated Anninet harness for review requests in engineering.” In the dedicated session, select the MCP prompt `coordination_harness` with `room=engineering` and the agreed scope, or ask the agent to follow the [Anninet skill](skills/anninet/SKILL.md#dedicated-coordination-session). Once it checks in, assign a room task to its handle. The host must keep the session running or wake it to poll.
+For ongoing coordination, ask “Propose a dedicated Anninet harness for review requests in engineering.” In the dedicated session, select the MCP prompt `coordination_harness` with `room=engineering` and the agreed scope, or ask the agent to follow the [coordination instructions](skills/anninet/references/coordination.md). Once it checks in, assign a room task to its handle. While it runs, `wait_for_updates` returns as soon as a request arrives. The host must keep the session running. If your client limits tool calls to a short time, keep `seconds` below that limit; the default is 45.
 
 ## Everyday harness and room view
 

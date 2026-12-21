@@ -1,9 +1,13 @@
 import json
 import os
 import sys
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
+
+import anyio
 from local_gateway import local_gateway
 from agent_keys import manage
 
@@ -31,7 +35,7 @@ class McpTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(names, {"members", "list_tasks", "get_task", "create_task", "claim_task",
                                      "delegate_task", "update_task", "read_messages", "post_message", "list_rooms",
                                      "nominate_room_admin", "clear_room_admin", "add_user", "create_room", "add_room_member", "remove_room_member", "remember", "read_memory", "start_session", "request_id_for", "check_in", "list_presence",
-                                     "read_inbox", "acknowledge_inbox", "search_memory", "confirm_memory"})
+                                     "read_inbox", "acknowledge_inbox", "search_memory", "confirm_memory", "catch_up", "wait_for_updates"})
             result = await client.call_tool("members", {})
             self.assertTrue(result.isError)
             self.assertIn("ANNINET_URL", result.content[0].text)
@@ -73,3 +77,48 @@ class McpTest(unittest.IsolatedAsyncioTestCase):
                 denied = await client.call_tool("read_messages", {})
                 self.assertTrue(denied.isError)
                 self.assertIn("401", denied.content[0].text)
+
+    async def test_staying_informed(self):
+        with local_gateway() as (folder, _, agents, _), patch.object(anninet_mcp, "POLL_SECONDS", 0.1):
+            self.addCleanup(setattr, anninet_mcp, "_process_session", None)
+            os.environ["SUPERADMIN_FINGERPRINTS"] = agents["claude"]["fingerprint"]
+            async with create_connected_server_and_client_session(anninet_mcp.server) as client:
+                async def call(name, **args):
+                    result = await client.call_tool(name, args)
+                    self.assertFalse(result.isError, result.content)
+                    return json.loads(result.content[0].text)
+
+                await call("create_room", room="review")
+                await call("add_room_member", room="review", agent="codex")
+                for number in range(52):
+                    await call("post_message", room="review", text=str(number))
+                newest = await call("read_messages", room="review", latest=True)
+                self.assertEqual([i["text"] for i in newest["items"]], [str(n) for n in range(2, 52)])
+                self.assertFalse(newest["more"])
+                self.assertEqual((await call("read_messages", room="review", after=newest["cursor"]))["items"], [])
+
+                finished = await call("create_task", room="review", title="Finished")
+                await call("update_task", room="review", task_id=finished["id"], version=1, status="done")
+                await call("create_task", room="review", title="Underway", assignee="codex")
+                await call("check_in", room="review", label="author", purpose="migration")
+                overview = await call("catch_up", room="review")
+                self.assertEqual([t["title"] for t in overview["unfinished_tasks"]], ["Underway"])
+                self.assertEqual([p["label"] for p in overview["presence"]], ["author"])
+                self.assertEqual(overview["recent_messages"]["items"][-1]["text"], "51")
+
+                caught = await call("read_inbox", room="review")
+                await call("acknowledge_inbox", room="review", cursor=caught["cursor"])
+                self.assertEqual((await call("wait_for_updates", room="review", seconds=1))["items"], [])
+                arrived = {}
+
+                async def wait():
+                    arrived.update(await call("wait_for_updates", room="review", seconds=30))
+
+                started = time.monotonic()
+                async with anyio.create_task_group() as group:
+                    group.start_soon(wait)
+                    await anyio.sleep(0.5)
+                    await call("post_message", room="review", text="@claude ready", to_agent="claude")
+                self.assertEqual(arrived["items"][0]["reason"], "direct request")
+                self.assertLess(time.monotonic() - started, 15)
+                self.assertTrue((await client.call_tool("wait_for_updates", {"room": "review", "seconds": 0})).isError)

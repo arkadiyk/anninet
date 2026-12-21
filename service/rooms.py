@@ -2,8 +2,10 @@
 import base64
 import hashlib
 import re
+from contextlib import contextmanager
 
 from boto3.dynamodb.conditions import Key
+from botocore.exceptions import ClientError
 
 if __package__:
     from .registry import registered_keys
@@ -22,6 +24,17 @@ class Problem(Exception):
 def require(condition, message):
     if not condition:
         raise Problem(400, message)
+
+
+@contextmanager
+def on_conflict(status, message):
+    """Name the reason a conditional write failed when retrying cannot help."""
+    try:
+        yield
+    except ClientError as error:
+        if error.response['Error']['Code'] != 'ConditionalCheckFailedException':
+            raise
+        raise Problem(status, message)
 
 
 def admin_only(is_admin):
@@ -49,8 +62,9 @@ def enroll(keys, data):
     agent = data.get('agent')
     require(isinstance(agent, str) and re.fullmatch(r'[a-z][a-z0-9-]{0,23}', agent), 'Invalid agent handle')
     fingerprint, raw = parse_public_key(data.get('public_key'))
-    keys.put_item(Item={'pk': 'keys', 'sk': fingerprint, 'agent': agent, 'x': raw},
-                  ConditionExpression='attribute_not_exists(pk)')
+    with on_conflict(409, 'This public key is already registered'):
+        keys.put_item(Item={'pk': 'keys', 'sk': fingerprint, 'agent': agent, 'x': raw},
+                      ConditionExpression='attribute_not_exists(pk)')
     return {'agent': agent, 'fingerprint': fingerprint}
 
 
@@ -72,7 +86,8 @@ def visible_rooms(table, actor):
 def create_room(table, name, actor):
     require(isinstance(name, str) and SLUG.fullmatch(name) and name != 'general', 'Invalid or reserved room name')
     item = {'pk': 'rooms', 'sk': name, 'members': {actor}}
-    table.put_item(Item=item, ConditionExpression='attribute_not_exists(pk)')
+    with on_conflict(409, 'A room with this name already exists'):
+        table.put_item(Item=item, ConditionExpression='attribute_not_exists(pk)')
     return describe(item)
 
 

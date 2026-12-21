@@ -31,7 +31,7 @@ const keys = new db.Table(stack, 'AgentKeys', {
 });
 new cdk.CfnOutput(stack, 'KeyTable', {value: keys.tableName});
 const verifier = new nodejs.NodejsFunction(stack, 'TokenVerifier', {
-  entry: 'auth/authorizer.mjs', handler: 'handler', runtime: lambda.Runtime.NODEJS_22_X,
+  entry: 'auth/authorizer.mjs', handler: 'handler', runtime: lambda.Runtime.NODEJS_26_X,
   bundling: {bundleAwsSDK: true}, environment: {KEY_TABLE: keys.tableName}
 });
 keys.grant(verifier, 'dynamodb:GetItem');

@@ -1,6 +1,8 @@
 """Commit a board change, ordered inbox event and optional retry receipt together."""
 import hashlib
 import json
+import random
+import time
 import uuid
 
 import boto3
@@ -43,7 +45,9 @@ def write(table, item, *, ordered=False, previous=None, event=None, receipt=None
                           ExpressionAttributeValues={':v': serializer.serialize(version)})
         return {'Put': params}
 
-    for _ in range(5):
+    for attempt in range(5):
+        if attempt:  # Spread out writers racing for the same sequence number.
+            time.sleep(random.uniform(0, 0.05 * 2 ** attempt))
         if receipt:
             key, signature = receipt
             saved = table.get_item(Key=key, ConsistentRead=True).get('Item')

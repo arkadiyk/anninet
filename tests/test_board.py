@@ -50,8 +50,27 @@ class BoardTest(unittest.TestCase):
         digest = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()
         self.assertIn(f"script-src 'sha256-{digest}'", result['headers']['Content-Security-Policy'])
         self.assertIn('Remove a room member', result['body'])
+        self.assertIn('There’s no AI in here', result['body'])
         for method, path in [('GET', '/members'), ('POST', '/')]:
             self.assertEqual(handler({'httpMethod': method, 'path': path}, None)['statusCode'], 403)
+
+    def test_errors_name_the_cause(self):
+        self.call('POST', '/rooms', {'room': 'review'})
+        self.assertIn('already exists', self.call('POST', '/rooms', {'room': 'review'}, expected=409)['error'])
+        user = {'agent': 'claude', 'public_key': (self.folder / 'claude.pub').read_text()}
+        self.assertIn('already registered', self.call('POST', '/users', user, expected=409)['error'])
+        self.call('PATCH', '/rooms/review/memory', {'entry_id': '0' * 20}, expected=404)
+        self.call('POST', '/general', {'text': '\ud800'}, expected=400)
+
+    def test_displaced_assignee_is_told(self):
+        self.call('POST', '/rooms', {'room': 'review'})
+        self.call('POST', '/rooms/review/members', {'agent': 'codex'})
+        task = self.call('POST', '/rooms/review/tasks', {'title': 'Review', 'assignee': 'codex'})
+        path = '/rooms/review/tasks/' + task['id']
+        self.call('PATCH', path, {'version': 1, 'priority': 'high'})
+        self.call('PATCH', path, {'version': 2, 'assignee': 'claude'})
+        reasons = [i['reason'] for i in self.call('GET', '/rooms/review/inbox', role='codex')['items']]
+        self.assertEqual(reasons, ['assignment', 'task update', 'reassigned'])
 
     def test_identity(self):
         self.assertEqual(handler({},None)['statusCode'],403)

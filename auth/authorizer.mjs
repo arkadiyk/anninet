@@ -1,6 +1,8 @@
 import {DynamoDBClient, GetItemCommand} from '@aws-sdk/client-dynamodb';
 import {decodeProtectedHeader, importJWK, jwtVerify} from 'jose';
 
+// Accept clients whose clocks run slightly fast. The board still enforces exact expiry.
+const CLOCK_TOLERANCE = 5;
 const db = new DynamoDBClient({});
 async function lookup(kid) {
   const {Item} = await db.send(new GetItemCommand({
@@ -27,7 +29,7 @@ export async function authorize(event, findKey) {
   let payload;
   try {
     ({payload} = await jwtVerify(token, key, {algorithms: ['EdDSA'], typ: 'anninet-request+jwt',
-      audience, maxTokenAge: 60, requiredClaims: ['iat','exp','jti','digest']}));
+      audience, maxTokenAge: 60, clockTolerance: CLOCK_TOLERANCE, requiredClaims: ['iat','exp','jti','digest']}));
     if (!Number.isSafeInteger(payload.iat) || !Number.isSafeInteger(payload.exp) ||
         payload.exp <= payload.iat || payload.exp > payload.iat + 60 ||
         typeof payload.jti !== 'string' || !/^[0-9a-f]{32}$/.test(payload.jti) ||

@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
 import uuid
@@ -42,6 +43,10 @@ def arguments():
         cmd.add_argument('--after', help='Cursor from the previous page')
         if action == 'read':
             cmd.add_argument('--task', help='Read this task thread (default: general)')
+            cmd.add_argument('--latest', action='store_true', help='Start with the newest page')
+    inbox = commands.add_parser('inbox', help='Assignments, mentions and replies addressed to you')
+    inbox.add_argument('--room', required=True)
+    inbox.add_argument('--after', help='Cursor from the previous page')
     post = commands.add_parser('say')
     post.add_argument('--request-id')
     post.add_argument('--to-agent')
@@ -121,10 +126,12 @@ def request(args):
             fields['assignee'] = None
         return ('PATCH' if task else 'POST'), room_path(room, f'tasks/{task}' if task else 'tasks'), fields
     routes = {'read': thread, 'show': room_path(room, f'tasks/{task}'), 'members': 'members',
-              'tasks': room_path(room, 'tasks'), 'rooms': 'rooms', 'memories': room_path(room or 'general', 'memory')}
+              'tasks': room_path(room, 'tasks'), 'inbox': room_path(room, 'inbox'), 'rooms': 'rooms', 'memories': room_path(room or 'general', 'memory')}
     path = routes[args.action]
     if getattr(args, 'after', None):
         path += '?' + urlencode({'after': args.after})
+    elif getattr(args, 'latest', False):
+        path += '?latest=1'
     return 'GET', path, None
 
 
@@ -181,5 +188,5 @@ def main():
 if __name__ == '__main__':
     try:
         sys.exit(main())
-    except (ValueError, OSError, httpx.HTTPError) as exc:
+    except (ValueError, OSError, sqlite3.Error, httpx.HTTPError) as exc:
         sys.exit(str(exc))
